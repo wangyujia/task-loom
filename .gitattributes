@@ -1,0 +1,11 @@
+# 统一换行符：仓库内与工作区一律使用 LF。
+#
+# 背景：本机 Windows 的 core.autocrlf=true 会在 checkout 时把文本转成 CRLF，
+# 而仓库在 C:\code、adapter 经 WSL 的 /mnt/c 访问，并用 git worktree 隔离任务。
+# CRLF 会带来两类问题：
+#   1) worktree 之间 / Windows 与 WSL 之间出现无意义的 CRLF diff 噪音；
+#   2) adapters/*.sh 若在 WSL 下以 CRLF 落盘，会因 ^M 导致 bad interpreter。
+#
+# 这里用 eol=lf 显式覆盖 core.autocrlf（.gitattributes 优先级更高）。
+# text=auto 让 Git 自动识别二进制文件并排除，不影响非文本产物。
+* text=auto eol=lf
