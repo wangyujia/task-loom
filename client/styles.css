@@ -1,0 +1,77 @@
+:root {
+  --bg: #141414;
+  --panel: #1d1d1d;
+  --line: #333;
+  --text: #ececec;
+  --muted: #9a9a9a;
+  --accent: #d8a15a;
+  --ok: #7dba7d;
+  --warn: #d8a15a;
+  --bad: #d27a7a;
+  --queued: #8aa0b8;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 14px/1.5 "Segoe UI", "PingFang SC", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+header, main { padding: 20px 24px; }
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+}
+h1, h2, h3 { margin: 0 0 8px; font-weight: 600; }
+p, .muted { color: var(--muted); margin: 0; }
+main {
+  display: grid;
+  grid-template-columns: 320px 320px 1fr;
+  gap: 16px;
+}
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px;
+}
+.panel-head, .row, .actions { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.stack { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.card, .detail {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: #181818;
+}
+button, input, select, textarea {
+  font: inherit;
+  color: var(--text);
+  background: #111;
+  border: 1px solid #444;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+button { cursor: pointer; background: #2a2a2a; }
+button.primary { background: #3a2d1c; border-color: var(--accent); }
+.pill {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  color: var(--muted);
+}
+.status { font-weight: 600; }
+.status.running, .status.claimed { color: var(--ok); }
+.status.awaiting-approval { color: var(--warn); }
+.status.failed, .status.timeout, .status.cancelled { color: var(--bad); }
+.status.ready, .status.draft { color: var(--queued); }
+.status.completed { color: var(--ok); }
+.hidden { display: none; }
+.steps { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.step { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; align-items: start; }
+pre { white-space: pre-wrap; color: var(--muted); }
+@media (max-width: 1100px) {
+  main { grid-template-columns: 1fr; }
+}

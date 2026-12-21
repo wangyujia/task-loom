@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>task-loom</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>task-loom</h1>
+      <p>本机流程编排。客户端只调用核心接口，不写任务库。</p>
+    </div>
+    <div id="health" class="pill">连接中</div>
+  </header>
+  <main>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>流程模板</h2>
+        <button id="new-template">新建模板</button>
+      </div>
+      <div id="templates" class="stack"></div>
+      <form id="template-form" class="stack hidden">
+        <input name="name" placeholder="模板名称" required>
+        <select name="worktree_mode">
+          <option value="per_step">每步独立工作树</option>
+          <option value="per_run">本次运行串行共用</option>
+        </select>
+        <textarea name="steps" rows="10" placeholder="步骤 JSON"></textarea>
+        <div class="row">
+          <button type="submit">保存为新版本</button>
+          <button type="button" id="cancel-template">取消</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>新建运行</h2>
+      </div>
+      <form id="draft-form" class="stack">
+        <select name="template_id" id="template-select" required></select>
+        <input name="goal" placeholder="这次要完成什么">
+        <input name="repo" placeholder="仓库路径，例如 C:\code\task-loom">
+        <input name="base_ref" placeholder="起始引用，找不到时回退到 HEAD" value="HEAD">
+        <select name="worktree_mode">
+          <option value="">沿用模板工作树策略</option>
+          <option value="per_step">每步独立工作树</option>
+          <option value="per_run">本次运行串行共用</option>
+        </select>
+        <button type="submit">创建草稿</button>
+      </form>
+      <form id="single-form" class="stack">
+        <h3>单步任务</h3>
+        <textarea name="text" rows="3" placeholder="一句话提交单步任务，校验后直接入队"></textarea>
+        <button type="submit">提交单步任务</button>
+      </form>
+    </section>
+
+    <section class="panel wide">
+      <div class="panel-head">
+        <h2>运行与确认</h2>
+        <button id="refresh">刷新</button>
+      </div>
+      <div id="approvals" class="stack"></div>
+      <div id="runs" class="stack"></div>
+      <div id="detail" class="detail hidden"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

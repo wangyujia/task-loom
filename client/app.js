@@ -1,0 +1,337 @@
+const state = {
+  templates: [],
+  runs: [],
+  currentRun: null,
+  detailDirty: false,
+};
+
+async function api(path, options) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || "请求失败");
+  }
+  return data;
+}
+
+function statusLabel(status) {
+  return {
+    draft: "草稿",
+    ready: "排队",
+    claimed: "已领取",
+    running: "执行中",
+    "awaiting-approval": "等待确认",
+    completed: "已完成",
+    failed: "失败",
+    timeout: "超时",
+    cancelled: "已取消",
+  }[status] || status;
+}
+
+function el(html) {
+  const box = document.createElement("div");
+  box.innerHTML = html.trim();
+  return box.firstElementChild;
+}
+
+async function refresh() {
+  try {
+    await api("/api/health");
+    document.getElementById("health").textContent = "核心已连接";
+  } catch (err) {
+    document.getElementById("health").textContent = "核心未连接";
+  }
+  state.templates = await api("/api/templates");
+  state.runs = await api("/api/runs");
+  const approvals = await api("/api/approvals");
+  renderTemplates();
+  renderRuns();
+  renderApprovals(approvals);
+  if (state.currentRun && !isEditingDetail()) {
+    await openRun(state.currentRun.run_id, { preserveEdits: false });
+  }
+}
+
+function isEditingDetail() {
+  if (state.detailDirty) {
+    return true;
+  }
+  const active = document.activeElement;
+  const detail = document.getElementById("detail");
+  if (!active || !detail || !detail.contains(active)) {
+    return false;
+  }
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
+}
+
+function renderTemplates() {
+  const root = document.getElementById("templates");
+  const select = document.getElementById("template-select");
+  const selected = select.value;
+  root.innerHTML = "";
+  select.innerHTML = "";
+  for (const tpl of state.templates) {
+    root.appendChild(el(`
+      <div class="card">
+        <strong>${escapeHtml(tpl.name)}</strong>
+        <div class="muted">v${escapeHtml(tpl.version)} · ${escapeHtml(tpl.worktree_mode)} · ${tpl.steps.length} 步</div>
+        <div class="actions">
+          <button data-edit="${escapeAttr(tpl.template_id)}">编辑</button>
+        </div>
+      </div>
+    `));
+    select.appendChild(el(`<option value="${escapeAttr(tpl.template_id)}">${escapeHtml(tpl.name)}</option>`));
+  }
+  if (selected && [...select.options].some((opt) => opt.value === selected)) {
+    select.value = selected;
+  }
+  root.querySelectorAll("[data-edit]").forEach((btn) => {
+    btn.onclick = () => editTemplate(btn.dataset.edit);
+  });
+}
+
+function renderRuns() {
+  const root = document.getElementById("runs");
+  root.innerHTML = "";
+  for (const run of state.runs) {
+    const current = run.current_step;
+    const agent = current && current.worker ? current.worker : "无执行中 Agent";
+    root.appendChild(el(`
+      <div class="card">
+        <div class="row">
+          <strong>${escapeHtml(run.name)}</strong>
+          <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
+        </div>
+        <div class="muted">${run.progress.completed}/${run.progress.total} · 当前 ${escapeHtml(current ? current.name : "无")} · ${escapeHtml(agent)}</div>
+        <div class="actions"><button data-open="${escapeAttr(run.run_id)}">打开</button></div>
+      </div>
+    `));
+  }
+  root.querySelectorAll("[data-open]").forEach((btn) => {
+    btn.onclick = () => openRun(btn.dataset.open, { preserveEdits: false });
+  });
+}
+
+function renderApprovals(items) {
+  const root = document.getElementById("approvals");
+  root.innerHTML = "";
+  if (!items.length) {
+    root.appendChild(el(`<div class="muted">当前没有待确认项</div>`));
+    return;
+  }
+  for (const item of items) {
+    root.appendChild(el(`
+      <div class="card">
+        <div class="status awaiting-approval">等待确认</div>
+        <div>${escapeHtml(item.summary)}</div>
+        <div class="muted">${escapeHtml(item.approval_id)} · ${escapeHtml(item.timing)} · ${escapeHtml(item.action)}</div>
+        <div class="actions">
+          <button class="primary" data-approve="${escapeAttr(item.approval_id)}" data-ver="${escapeAttr(item.content_version)}">同意</button>
+          <button data-reject="${escapeAttr(item.approval_id)}" data-ver="${escapeAttr(item.content_version)}">拒绝</button>
+        </div>
+      </div>
+    `));
+  }
+  root.querySelectorAll("[data-approve]").forEach((btn) => {
+    btn.onclick = () => decide(btn.dataset.approve, "approved", btn.dataset.ver);
+  });
+  root.querySelectorAll("[data-reject]").forEach((btn) => {
+    btn.onclick = () => decide(btn.dataset.reject, "rejected", btn.dataset.ver);
+  });
+}
+
+async function decide(approvalId, decision, contentVersion) {
+  await api(`/api/approvals/${approvalId}/decide`, {
+    method: "POST",
+    body: JSON.stringify({
+      decision,
+      actor: "local-user",
+      source: "client",
+      content_version: contentVersion,
+    }),
+  });
+  await refresh();
+}
+
+async function openRun(runId, options) {
+  const preserveEdits = Boolean(options && options.preserveEdits);
+  if (preserveEdits && isEditingDetail() && state.currentRun && state.currentRun.run_id === runId) {
+    return;
+  }
+  const run = await api(`/api/runs/${runId}`);
+  state.currentRun = run;
+  state.detailDirty = false;
+  const detail = document.getElementById("detail");
+  detail.classList.remove("hidden");
+  const steps = (run.tasks && run.tasks.length ? run.tasks : run.steps).map((step, index) => {
+    const status = step.status || "draft";
+    const worker = step.worker;
+    const showAgent = ["claimed", "running"].includes(status);
+    return `
+      <div class="step">
+        <div>${index + 1}</div>
+        <div>
+          <strong>${escapeHtml(step.step_name || step.name)}</strong>
+          <div class="muted">${escapeHtml(step.goal || "")}</div>
+          <div class="muted">${showAgent ? "当前 Agent: " + escapeHtml(worker) : "指定 Agent: " + escapeHtml(worker)}</div>
+        </div>
+        <div class="status ${escapeAttr(status)}">${statusLabel(status)}</div>
+      </div>
+    `;
+  }).join("");
+  const editable = run.status === "draft" || run.status === "running" || run.status === "awaiting-approval";
+  detail.innerHTML = `
+    <div class="row">
+      <h3>${escapeHtml(run.name)}</h3>
+      <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
+    </div>
+    <div class="muted">revision ${escapeHtml(run.revision)} · ${escapeHtml(run.worktree_mode)} · ${escapeHtml(run.repo || "")}</div>
+    <div class="steps">${steps}</div>
+    ${editable ? `
+      <form id="edit-run" class="stack">
+        <input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="本次目标">
+        <textarea name="steps" rows="12">${escapeHtml(JSON.stringify(run.tasks && run.tasks.length ? tasksToSteps(run.tasks) : run.steps, null, 2))}</textarea>
+        <div class="row">
+          <button type="submit">保存修改</button>
+          ${run.status === "draft" ? '<button type="button" id="start-run" class="primary">开始运行</button>' : ""}
+        </div>
+      </form>
+    ` : ""}
+    <pre>${escapeHtml(JSON.stringify(run.approvals || [], null, 2))}</pre>
+  `;
+  const form = document.getElementById("edit-run");
+  if (form) {
+    form.addEventListener("input", () => {
+      state.detailDirty = true;
+    });
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const steps = JSON.parse(form.steps.value);
+      await api(`/api/runs/${run.run_id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          revision: run.revision,
+          goal: form.goal.value,
+          steps,
+        }),
+      });
+      state.detailDirty = false;
+      await refresh();
+    };
+  }
+  const start = document.getElementById("start-run");
+  if (start) {
+    start.onclick = async () => {
+      await api(`/api/runs/${run.run_id}/start`, {
+        method: "POST",
+        body: JSON.stringify({ revision: run.revision }),
+      });
+      state.detailDirty = false;
+      await refresh();
+    };
+  }
+}
+
+function tasksToSteps(tasks) {
+  return tasks.map((task) => ({
+    key: task.step_key,
+    name: task.step_name,
+    goal: task.goal,
+    worker: task.worker,
+    model: task.model,
+    confirm_before: Boolean(task.confirm_before),
+    confirm_after: Boolean(task.confirm_after),
+    code_step: (task.constraints || {}).code_step !== false,
+    acceptance: task.acceptance,
+    checks: task.checks,
+    constraints: task.constraints,
+    retry_policy: task.retry_policy,
+  }));
+}
+
+function editTemplate(templateId) {
+  const tpl = state.templates.find((item) => item.template_id === templateId);
+  const form = document.getElementById("template-form");
+  form.classList.remove("hidden");
+  form.dataset.templateId = templateId;
+  form.name.value = tpl.name;
+  form.worktree_mode.value = tpl.worktree_mode;
+  form.steps.value = JSON.stringify(tpl.steps, null, 2);
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function escapeAttr(value) {
+  return escapeHtml(value).replaceAll('"', "&quot;");
+}
+
+document.getElementById("refresh").onclick = () => refresh();
+document.getElementById("new-template").onclick = () => {
+  const form = document.getElementById("template-form");
+  form.classList.remove("hidden");
+  form.dataset.templateId = "";
+  form.name.value = "";
+  form.worktree_mode.value = "per_step";
+  form.steps.value = JSON.stringify([
+    { key: "step-1", name: "步骤 1", goal: "", worker: "grok", confirm_after: true, code_step: true }
+  ], null, 2);
+};
+document.getElementById("cancel-template").onclick = () => {
+  document.getElementById("template-form").classList.add("hidden");
+};
+document.getElementById("template-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const payload = {
+    name: form.name.value,
+    worktree_mode: form.worktree_mode.value,
+    steps: JSON.parse(form.steps.value),
+  };
+  if (form.dataset.templateId) {
+    await api(`/api/templates/${form.dataset.templateId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  } else {
+    await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+  }
+  form.classList.add("hidden");
+  await refresh();
+};
+document.getElementById("draft-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const run = await api("/api/runs", {
+    method: "POST",
+    body: JSON.stringify({
+      template_id: form.template_id.value,
+      goal: form.goal.value,
+      repo: form.repo.value,
+      base_ref: form.base_ref.value || "HEAD",
+      worktree_mode: form.worktree_mode.value || undefined,
+    }),
+  });
+  await refresh();
+  await openRun(run.run_id, { preserveEdits: false });
+};
+document.getElementById("single-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  await api("/api/tasks", {
+    method: "POST",
+    body: JSON.stringify({ text: form.text.value }),
+  });
+  form.text.value = "";
+  await refresh();
+};
+
+refresh();
+setInterval(refresh, 3000);

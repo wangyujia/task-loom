@@ -1,0 +1,39 @@
+# task-loom
+
+本机确定性编排核心。第一版按 `docs/` 的 v0.3 讨论稿实现，后续再修正。
+
+## 启动
+
+在 WSL 中：
+
+```bash
+cd /mnt/c/code/task-loom
+python3 -m task_loom serve
+```
+
+在 Windows 中打开客户端：
+
+```powershell
+powershell -File C:\code\task-loom\client\launch.ps1
+```
+
+客户端地址：`http://127.0.0.1:7420/`。核心默认只监听本机回环地址。
+
+库文件和进程锁在 WSL 的 `~/.task-loom/`，不放 `/mnt/c`。
+
+## 第一版约定
+
+- 编排核心是单进程 SQLite 状态机，adapter 只返回 result。
+- 模板、草稿、启动、未领取步骤编辑、双端确认已接通。
+- 软件开发模板默认 `per_step`，可改为 `per_run`。
+- 无脚本检查时，第一版走人工验收确认。这是 D1 拍板前的落地默认，不是最终验收方案。
+- CLI 无法可靠中途拦截时，第一版禁止自动 push / 删文件 / 装依赖，不重放整步。这是 D2 的落地退路。
+- 工作树第一版保留不清理。这是 D4 拍板前的落地默认。
+- `grok` / `agy` / `codebuddy` 未安装或未登录时，对应任务失败并记录 `cli-unavailable` 或认证错误。测试使用 `mock` adapter。
+
+## 测试
+
+```bash
+cd /mnt/c/code/task-loom
+python3 -m unittest discover -s tests -v
+```

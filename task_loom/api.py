@@ -1,0 +1,153 @@
+"""Local HTTP API and static client. The client never opens SQLite."""
+
+from __future__ import annotations
+
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from task_loom.core import Core
+from task_loom.errors import CoreError
+from task_loom.feishu import FeishuConnector
+from task_loom.intelligence import propose_envelope
+
+
+CLIENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "client"))
+
+
+def make_handler(core: Core, feishu: FeishuConnector):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            try:
+                parsed = urlparse(self.path)
+                if parsed.path in {"/", "/index.html"}:
+                    return self._file("index.html", "text/html; charset=utf-8")
+                if parsed.path.startswith("/client/"):
+                    return self._file(parsed.path[len("/client/") :], _mime(parsed.path))
+                if parsed.path in {"/app.js", "/styles.css"}:
+                    return self._file(parsed.path.lstrip("/"), _mime(parsed.path))
+                if parsed.path == "/api/health":
+                    return self._json({"ok": True, "service": "task-loom"})
+                if parsed.path == "/api/templates":
+                    return self._json(core.list_templates())
+                if parsed.path.startswith("/api/templates/"):
+                    template_id = parsed.path.split("/")[3]
+                    return self._json(core.get_template(template_id))
+                if parsed.path == "/api/runs":
+                    return self._json(core.list_runs())
+                if parsed.path.startswith("/api/runs/"):
+                    return self._json(core.get_run(parsed.path.split("/")[3]))
+                if parsed.path.startswith("/api/tasks/"):
+                    return self._json(core.get_task(parsed.path.split("/")[3]))
+                if parsed.path == "/api/approvals":
+                    query = parse_qs(parsed.query)
+                    status = (query.get("status") or ["pending"])[0]
+                    if status == "all":
+                        status = None
+                    return self._json(core.list_approvals(status))
+                self._json({"error": "not found"}, 404)
+            except CoreError as exc:
+                self._json({"error": exc.message, "code": exc.code}, exc.status)
+            except Exception as exc:
+                self._json({"error": str(exc)}, 500)
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                parsed = urlparse(self.path)
+                body = self._read_json()
+                if parsed.path == "/api/templates":
+                    return self._json(core.create_template(body), 201)
+                if parsed.path == "/api/runs":
+                    return self._json(core.create_draft(body), 201)
+                if parsed.path.endswith("/start") and parsed.path.startswith("/api/runs/"):
+                    run_id = parsed.path.split("/")[3]
+                    return self._json(core.start_run(run_id, body))
+                if parsed.path == "/api/tasks":
+                    text = body.get("text")
+                    payload = propose_envelope(text, core.cfg) if text else body
+                    return self._json(core.submit_single(payload), 201)
+                if parsed.path.startswith("/api/approvals/") and parsed.path.endswith("/decide"):
+                    approval_id = parsed.path.split("/")[3]
+                    body.setdefault("actor", "local-user")
+                    body.setdefault("source", "client")
+                    return self._json(core.decide_approval(approval_id, body))
+                if parsed.path == "/api/inbound/feishu":
+                    return self._json(feishu.handle_event(body, source="feishu"))
+                if parsed.path == "/api/inbound/hermes":
+                    return self._json(feishu.handle_event(body, source="hermes"))
+                if parsed.path == "/api/inbound/text":
+                    return self._json(feishu.handle_event(body, source=body.get("source") or "local"))
+                self._json({"error": "not found"}, 404)
+            except CoreError as exc:
+                self._json({"error": exc.message, "code": exc.code}, exc.status)
+            except Exception as exc:
+                self._json({"error": str(exc)}, 500)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            try:
+                parsed = urlparse(self.path)
+                body = self._read_json()
+                if parsed.path.startswith("/api/runs/"):
+                    return self._json(core.save_run(parsed.path.split("/")[3], body))
+                if parsed.path.startswith("/api/templates/"):
+                    body["template_id"] = parsed.path.split("/")[3]
+                    return self._json(core.create_template(body))
+                self._json({"error": "not found"}, 404)
+            except CoreError as exc:
+                self._json({"error": exc.message, "code": exc.code}, exc.status)
+            except Exception as exc:
+                self._json({"error": str(exc)}, 500)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            if not raw:
+                return {}
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+
+        def _json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _file(self, name: str, mime: str) -> None:
+            path = os.path.abspath(os.path.join(CLIENT_DIR, name))
+            if not path.startswith(CLIENT_DIR) or not os.path.isfile(path):
+                return self._json({"error": "not found"}, 404)
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    return Handler
+
+
+def serve(core: Core, feishu: FeishuConnector, host: str, port: int) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), make_handler(core, feishu))
+    return server
+
+
+def _mime(path: str) -> str:
+    if path.endswith(".js"):
+        return "application/javascript; charset=utf-8"
+    if path.endswith(".css"):
+        return "text/css; charset=utf-8"
+    if path.endswith(".html"):
+        return "text/html; charset=utf-8"
+    return "application/octet-stream"
