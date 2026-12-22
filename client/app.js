@@ -1,7 +1,9 @@
 const state = {
   templates: [],
   runs: [],
+  singles: [],
   currentRun: null,
+  currentTask: null,
   detailDirty: false,
 };
 
@@ -37,21 +39,43 @@ function el(html) {
   return box.firstElementChild;
 }
 
+function showError(err) {
+  const banner = document.getElementById("banner");
+  banner.textContent = err && err.message ? err.message : String(err || "请求失败");
+  banner.classList.remove("hidden");
+}
+
+function clearError() {
+  const banner = document.getElementById("banner");
+  banner.textContent = "";
+  banner.classList.add("hidden");
+}
+
 async function refresh() {
   try {
     await api("/api/health");
     document.getElementById("health").textContent = "核心已连接";
   } catch (err) {
     document.getElementById("health").textContent = "核心未连接";
+    showError(err);
+    return;
   }
-  state.templates = await api("/api/templates");
-  state.runs = await api("/api/runs");
-  const approvals = await api("/api/approvals");
-  renderTemplates();
-  renderRuns();
-  renderApprovals(approvals);
-  if (state.currentRun && !isEditingDetail()) {
-    await openRun(state.currentRun.run_id, { preserveEdits: false });
+  try {
+    state.templates = await api("/api/templates");
+    state.runs = await api("/api/runs");
+    state.singles = await api("/api/tasks");
+    const approvals = await api("/api/approvals");
+    renderTemplates();
+    renderRuns();
+    renderSingles();
+    renderApprovals(approvals);
+    if (state.currentRun && !isEditingDetail()) {
+      await openRun(state.currentRun.run_id, { preserveEdits: false });
+    } else if (state.currentTask && !isEditingDetail()) {
+      await openTask(state.currentTask.id);
+    }
+  } catch (err) {
+    showError(err);
   }
 }
 
@@ -111,7 +135,32 @@ function renderRuns() {
     `));
   }
   root.querySelectorAll("[data-open]").forEach((btn) => {
-    btn.onclick = () => openRun(btn.dataset.open, { preserveEdits: false });
+    btn.onclick = () => openRun(btn.dataset.open, { preserveEdits: false }).catch(showError);
+  });
+}
+
+function renderSingles() {
+  const root = document.getElementById("singles");
+  root.innerHTML = "";
+  if (!state.singles.length) {
+    root.appendChild(el(`<div class="muted">当前没有单步任务</div>`));
+    return;
+  }
+  for (const task of state.singles) {
+    const agent = ["claimed", "running"].includes(task.status) ? task.worker : "无执行中 Agent";
+    root.appendChild(el(`
+      <div class="card">
+        <div class="row">
+          <strong>${escapeHtml(task.goal)}</strong>
+          <span class="status ${escapeAttr(task.status)}">${statusLabel(task.status)}</span>
+        </div>
+        <div class="muted">${escapeHtml(task.id)} · ${escapeHtml(agent)}</div>
+        <div class="actions"><button data-task="${escapeAttr(task.id)}">打开</button></div>
+      </div>
+    `));
+  }
+  root.querySelectorAll("[data-task]").forEach((btn) => {
+    btn.onclick = () => openTask(btn.dataset.task).catch(showError);
   });
 }
 
@@ -144,16 +193,36 @@ function renderApprovals(items) {
 }
 
 async function decide(approvalId, decision, contentVersion) {
-  await api(`/api/approvals/${approvalId}/decide`, {
-    method: "POST",
-    body: JSON.stringify({
-      decision,
-      actor: "local-user",
-      source: "client",
-      content_version: contentVersion,
-    }),
-  });
-  await refresh();
+  try {
+    clearError();
+    await api(`/api/approvals/${approvalId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({
+        decision,
+        actor: "local-user",
+        source: "client",
+        content_version: contentVersion,
+      }),
+    });
+    await refresh();
+  } catch (err) {
+    showError(err);
+  }
+}
+
+function artifactBlock(task) {
+  const texts = task.artifact_texts || {};
+  const error = task.error_message
+    ? `<div class="muted">失败原因: ${escapeHtml(task.error_type || "")} ${escapeHtml(task.error_message)}</div>`
+    : "";
+  const commits = `<div class="muted">输入 ${escapeHtml(task.input_commit || "无")} · 输出 ${escapeHtml(task.output_commit || "无")}</div>`;
+  const blocks = ["summary", "log", "diff"].map((key) => {
+    if (!texts[key]) {
+      return "";
+    }
+    return `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>`;
+  }).join("");
+  return `${error}${commits}${blocks}`;
 }
 
 async function openRun(runId, options) {
@@ -163,6 +232,7 @@ async function openRun(runId, options) {
   }
   const run = await api(`/api/runs/${runId}`);
   state.currentRun = run;
+  state.currentTask = null;
   state.detailDirty = false;
   const detail = document.getElementById("detail");
   detail.classList.remove("hidden");
@@ -177,6 +247,7 @@ async function openRun(runId, options) {
           <strong>${escapeHtml(step.step_name || step.name)}</strong>
           <div class="muted">${escapeHtml(step.goal || "")}</div>
           <div class="muted">${showAgent ? "当前 Agent: " + escapeHtml(worker) : "指定 Agent: " + escapeHtml(worker)}</div>
+          ${step.id ? artifactBlock(step) : ""}
         </div>
         <div class="status ${escapeAttr(status)}">${statusLabel(status)}</div>
       </div>
@@ -209,30 +280,60 @@ async function openRun(runId, options) {
     });
     form.onsubmit = async (event) => {
       event.preventDefault();
-      const steps = JSON.parse(form.steps.value);
-      await api(`/api/runs/${run.run_id}`, {
-        method: "PUT",
-        body: JSON.stringify({
-          revision: run.revision,
-          goal: form.goal.value,
-          steps,
-        }),
-      });
-      state.detailDirty = false;
-      await refresh();
+      try {
+        clearError();
+        const steps = JSON.parse(form.steps.value);
+        await api(`/api/runs/${run.run_id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            revision: run.revision,
+            goal: form.goal.value,
+            steps,
+          }),
+        });
+        state.detailDirty = false;
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
     };
   }
   const start = document.getElementById("start-run");
   if (start) {
     start.onclick = async () => {
-      await api(`/api/runs/${run.run_id}/start`, {
-        method: "POST",
-        body: JSON.stringify({ revision: run.revision }),
-      });
-      state.detailDirty = false;
-      await refresh();
+      try {
+        clearError();
+        await api(`/api/runs/${run.run_id}/start`, {
+          method: "POST",
+          body: JSON.stringify({ revision: run.revision }),
+        });
+        state.detailDirty = false;
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
     };
   }
+}
+
+async function openTask(taskId) {
+  const task = await api(`/api/tasks/${taskId}`);
+  state.currentTask = task;
+  state.currentRun = null;
+  state.detailDirty = false;
+  const detail = document.getElementById("detail");
+  detail.classList.remove("hidden");
+  const showAgent = ["claimed", "running"].includes(task.status);
+  detail.innerHTML = `
+    <div class="row">
+      <h3>${escapeHtml(task.goal)}</h3>
+      <span class="status ${escapeAttr(task.status)}">${statusLabel(task.status)}</span>
+    </div>
+    <div class="muted">${escapeHtml(task.id)} · ${showAgent ? "当前 Agent: " + escapeHtml(task.worker) : "指定 Agent: " + escapeHtml(task.worker)}</div>
+    <div class="muted">${escapeHtml(task.repo || "")}</div>
+    ${artifactBlock(task)}
+    <pre>${escapeHtml(JSON.stringify(task.approvals || [], null, 2))}</pre>
+  `;
 }
 
 function tasksToSteps(tasks) {
@@ -290,47 +391,63 @@ document.getElementById("cancel-template").onclick = () => {
 document.getElementById("template-form").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
-  const payload = {
-    name: form.name.value,
-    worktree_mode: form.worktree_mode.value,
-    steps: JSON.parse(form.steps.value),
-  };
-  if (form.dataset.templateId) {
-    await api(`/api/templates/${form.dataset.templateId}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  } else {
-    await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+  try {
+    clearError();
+    const payload = {
+      name: form.name.value,
+      worktree_mode: form.worktree_mode.value,
+      steps: JSON.parse(form.steps.value),
+    };
+    if (form.dataset.templateId) {
+      await api(`/api/templates/${form.dataset.templateId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+    } else {
+      await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+    }
+    form.classList.add("hidden");
+    await refresh();
+  } catch (err) {
+    showError(err);
   }
-  form.classList.add("hidden");
-  await refresh();
 };
 document.getElementById("draft-form").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
-  const run = await api("/api/runs", {
-    method: "POST",
-    body: JSON.stringify({
-      template_id: form.template_id.value,
-      goal: form.goal.value,
-      repo: form.repo.value,
-      base_ref: form.base_ref.value || "HEAD",
-      worktree_mode: form.worktree_mode.value || undefined,
-    }),
-  });
-  await refresh();
-  await openRun(run.run_id, { preserveEdits: false });
+  try {
+    clearError();
+    const run = await api("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({
+        template_id: form.template_id.value,
+        goal: form.goal.value,
+        repo: form.repo.value,
+        base_ref: form.base_ref.value || "HEAD",
+        worktree_mode: form.worktree_mode.value || undefined,
+      }),
+    });
+    await refresh();
+    await openRun(run.run_id, { preserveEdits: false });
+  } catch (err) {
+    showError(err);
+  }
 };
 document.getElementById("single-form").onsubmit = async (event) => {
   event.preventDefault();
   const form = event.target;
-  await api("/api/tasks", {
-    method: "POST",
-    body: JSON.stringify({ text: form.text.value }),
-  });
-  form.text.value = "";
-  await refresh();
+  try {
+    clearError();
+    const task = await api("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({ text: form.text.value }),
+    });
+    form.text.value = "";
+    await refresh();
+    await openTask(task.id);
+  } catch (err) {
+    showError(err);
+  }
 };
 
 refresh();

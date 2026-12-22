@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   first_claimed_at REAL,
   leased_until REAL,
   lease_recovery_count INTEGER NOT NULL DEFAULT 0,
+  attempt INTEGER NOT NULL DEFAULT 0,
   input_commit TEXT,
   output_commit TEXT,
   confirm_before INTEGER NOT NULL DEFAULT 0,
@@ -136,6 +137,12 @@ class Database:
         self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}
+        if "attempt" not in columns:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:

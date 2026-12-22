@@ -41,9 +41,18 @@ def make_handler(core: Core, feishu: FeishuConnector):
                 if parsed.path == "/api/runs":
                     return self._json(core.list_runs())
                 if parsed.path.startswith("/api/runs/"):
-                    return self._json(core.get_run(parsed.path.split("/")[3]))
+                    run = core.get_run(parsed.path.split("/")[3])
+                    for task in run.get("tasks") or []:
+                        task["artifact_texts"] = _read_artifacts(task.get("artifacts") or {})
+                    return self._json(run)
+                if parsed.path == "/api/tasks":
+                    query = parse_qs(parsed.query)
+                    singles = (query.get("singles") or ["1"])[0] != "0"
+                    return self._json(core.list_tasks(singles_only=singles))
                 if parsed.path.startswith("/api/tasks/"):
-                    return self._json(core.get_task(parsed.path.split("/")[3]))
+                    task = core.get_task(parsed.path.split("/")[3])
+                    task["artifact_texts"] = _read_artifacts(task.get("artifacts") or {})
+                    return self._json(task)
                 if parsed.path == "/api/approvals":
                     query = parse_qs(parsed.query)
                     status = (query.get("status") or ["pending"])[0]
@@ -141,6 +150,20 @@ def make_handler(core: Core, feishu: FeishuConnector):
 def serve(core: Core, feishu: FeishuConnector, host: str, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), make_handler(core, feishu))
     return server
+
+
+def _read_artifacts(artifacts: dict[str, Any]) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for key in ("summary", "log", "diff"):
+        path = artifacts.get(key)
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                texts[key] = fh.read()[-8000:]
+        except OSError:
+            continue
+    return texts
 
 
 def _mime(path: str) -> str:

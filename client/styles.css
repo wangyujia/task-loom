@@ -69,6 +69,19 @@ button.primary { background: #3a2d1c; border-color: var(--accent); }
 .status.ready, .status.draft { color: var(--queued); }
 .status.completed { color: var(--ok); }
 .hidden { display: none; }
+.banner {
+  margin: 12px 24px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--bad);
+  border-radius: 8px;
+  color: var(--bad);
+  background: #2a1b1b;
+}
+.artifact {
+  margin-top: 8px;
+  max-height: 180px;
+  overflow: auto;
+}
 .steps { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .step { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; align-items: start; }
 pre { white-space: pre-wrap; color: var(--muted); }

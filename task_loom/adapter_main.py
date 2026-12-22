@@ -61,6 +61,8 @@ def main(argv: list[str]) -> int:
     envelope = payload["envelope"]
     cfg = payload["config"]
     result = run_worker(worker, envelope, cfg)
+    if envelope.get("attempt") is not None:
+        result["attempt"] = envelope.get("attempt")
     with open(result_path, "w", encoding="utf-8") as fh:
         json.dump(result, fh, ensure_ascii=False)
     return 0 if result.get("status") in {"success", "awaiting-approval"} else 1
@@ -75,10 +77,16 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
     constraints = envelope.get("constraints") or {}
     code_step = constraints.get("code_step", True)
     worktree = None
+    workdir = None
     try:
         if code_step and envelope.get("repo"):
             worktree = prepare_worktree(cfg, envelope)
+            workdir = worktree
+        elif envelope.get("repo"):
+            workdir = _repo_workdir(envelope["repo"])
         prompt = build_prompt(envelope, worktree)
+        if envelope.get("resume"):
+            return _resume_gated_action(envelope, worktree, artifacts_dir)
         if worker == "mock":
             output = _run_mock(envelope, worktree, prompt)
             exit_code = 0
@@ -86,9 +94,7 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             cli = _find_cli(worker)
             if not cli:
                 return _fail("cli-unavailable", f"{worker} CLI 未安装或不在 PATH", artifacts_dir)
-            if envelope.get("resume"):
-                return _resume_gated_action(envelope, worktree, artifacts_dir)
-            invoked = _invoke_cli(worker, cli, envelope, worktree, prompt, cfg, artifacts_dir)
+            invoked = _invoke_cli(worker, cli, envelope, workdir, prompt, cfg, artifacts_dir)
             if invoked["timed_out"]:
                 _write(log_path, invoked.get("output") or "CLI 运行超过 timeout_minutes")
                 return {
@@ -117,7 +123,7 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             return _fail("worktree-conflict", "代码步骤没有准备工作树", artifacts_dir)
         _write(diff_path, diff_text)
         _write(summary_path, output[-4000:] if output else envelope.get("goal") or "")
-        evidence = run_checks(envelope, worktree["wsl"] if worktree else None)
+        evidence = run_checks(envelope, (workdir or {}).get("wsl") if workdir else None)
         status = "success" if exit_code == 0 else "failed"
         if status == "success" and code_step and envelope.get("repo") and not output_commit:
             return _fail("worktree-conflict", "缺少 output_commit，停止交接", artifacts_dir)
@@ -140,6 +146,8 @@ def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> s
     lines = [
         f"任务: {envelope.get('goal')}",
         f"步骤: {envelope.get('step_name') or envelope.get('id')}",
+        f"仓库: {envelope.get('repo') or ''}",
+        f"输入提交: {envelope.get('input_commit') or ''}",
         "验收:",
     ]
     for item in envelope.get("acceptance") or []:
@@ -162,6 +170,9 @@ def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> s
         candidate = os.path.join(as_wsl(envelope["repo"]), "AGENTS.md")
         if os.path.isfile(candidate):
             agents = candidate
+        lines.append(f"请在仓库 {envelope['repo']} 中阅读代码与文档，不要改这个仓库。")
+    if worktree:
+        lines.append(f"当前工作树: {worktree.get('win') or worktree.get('wsl')}")
     if agents:
         lines.append(f"请遵守 {agents} 中的约定。")
     return "\n".join(lines)
@@ -179,14 +190,14 @@ def _invoke_cli(
     worker: str,
     cli: str,
     envelope: dict[str, Any],
-    worktree: dict[str, str] | None,
+    workdir: dict[str, str] | None,
     prompt: str,
     cfg: dict[str, Any],
     artifacts_dir: str,
 ) -> dict[str, Any]:
     timeout = int((envelope.get("constraints") or {}).get("timeout_minutes") or 20) * 60
-    cwd_win = worktree["win"] if worktree else None
-    cwd_wsl = worktree["wsl"] if worktree else None
+    cwd_win = workdir["win"] if workdir else None
+    cwd_wsl = workdir["wsl"] if workdir else None
     if worker == "hermes":
         cmd = [cli, "chat", "--oneshot", "-Q", "--query-file", "-"]
         if cwd_wsl:
@@ -242,7 +253,17 @@ def _cli_args(
     if worker == "agy":
         return ["-p", prompt]
     if worker == "codebuddy":
-        return ["-p", prompt, "-y", "--output-format", "json"]
+        args = ["-p", prompt, "-y", "--output-format", "json"]
+        for rule in (
+            "Bash(git push*)",
+            "Bash(rm *)",
+            "Bash(rmdir *)",
+            "Bash(del *)",
+            "Bash(npm install*)",
+            "Bash(pip install*)",
+        ):
+            args.extend(["--disallowedTools", rule])
+        return args
     return ["-p", prompt]
 
 
@@ -319,10 +340,10 @@ def _find_cli(worker: str) -> str | None:
         proc = subprocess.run(
             ["cmd.exe", "/c", f"where {worker}"],
             capture_output=True,
-            text=True,
         )
+        stdout = _decode_cli_output(proc.stdout)
         if proc.returncode == 0:
-            line = proc.stdout.splitlines()[0].strip()
+            line = stdout.splitlines()[0].strip() if stdout.splitlines() else ""
             if line:
                 return line
     except OSError:
@@ -365,6 +386,27 @@ def _runtime_paths(cfg: dict[str, Any], envelope: dict[str, Any], suffix: str) -
     os.makedirs(folder_wsl, exist_ok=True)
     name = f"{envelope['id']}{suffix}"
     return os.path.join(folder_wsl, name), as_win(os.path.join(folder_win, name))
+
+
+def _repo_workdir(repo: str) -> dict[str, str] | None:
+    wsl = as_wsl(repo)
+    if not os.path.isdir(wsl):
+        return None
+    win = as_win(repo) if is_windows_path(repo) else as_win(wsl)
+    return {"win": win, "wsl": wsl}
+
+
+def _decode_cli_output(raw: bytes | str | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for encoding in ("utf-8", "gbk", "mbcs"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def _artifact_dir(cfg: dict[str, Any], envelope: dict[str, Any]) -> str:

@@ -89,7 +89,7 @@ def sanitize_proposal(proposal: dict[str, Any], cfg: dict[str, Any]) -> dict[str
 def parse_decision(text: str) -> dict[str, str] | None:
     raw = (text or "").strip()
     match = re.search(
-        r"(同意|批准|approve|拒绝|驳回|reject)\s*[:：]?\s*([A-Za-z0-9_\-]+)",
+        r"(同意|批准|approve|拒绝|驳回|reject)\s*[:：]?\s*([A-Za-z0-9_\-]+)(?:\s+([A-Fa-f0-9]{8,}))?",
         raw,
         re.IGNORECASE,
     )
@@ -97,7 +97,10 @@ def parse_decision(text: str) -> dict[str, str] | None:
         return None
     verb = match.group(1).lower()
     decision = "approved" if verb in {"同意", "批准", "approve"} else "rejected"
-    return {"decision": decision, "approval_id": match.group(2)}
+    parsed = {"decision": decision, "approval_id": match.group(2)}
+    if match.group(3):
+        parsed["content_version"] = match.group(3)
+    return parsed
 
 
 def _try_json(text: str) -> dict[str, Any] | None:

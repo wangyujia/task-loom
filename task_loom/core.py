@@ -13,7 +13,8 @@ from typing import Any
 from task_loom.db import Database, dumps, loads, now, row_run, row_task, row_template
 from task_loom.errors import CoreError
 from task_loom.intelligence import sanitize_proposal
-from task_loom.worktree import resolve_commit
+from task_loom.paths import as_wsl
+from task_loom.worktree import is_ancestor, resolve_commit
 
 
 TERMINAL = {"completed", "failed", "timeout", "cancelled"}
@@ -181,9 +182,14 @@ class Core:
     # --- runs / drafts ---
 
     def create_draft(self, payload: dict[str, Any]) -> dict[str, Any]:
-        template = self.get_template(payload["template_id"], payload.get("template_version"))
+        template_id = payload.get("template_id")
+        if not template_id:
+            raise CoreError("缺少 template_id")
+        template = self.get_template(str(template_id), payload.get("template_version"))
         steps = self._normalize_steps(payload.get("steps") or template["steps"])
         mode = payload.get("worktree_mode") or template["worktree_mode"]
+        if mode not in {"per_step", "per_run"}:
+            raise CoreError("工作树策略只能是 per_step 或 per_run")
         run_id = new_id("run")
         name = str(payload.get("name") or template["name"])
 
@@ -270,13 +276,21 @@ class Core:
                     return
                 raise CoreError("只有草稿可以启动")
             expected = payload.get("revision")
-            if expected is not None and int(expected) != int(run["revision"]):
+            if expected is None or int(expected) != int(run["revision"]):
                 raise CoreError("版本冲突，请刷新后再启动", code="conflict", status=409)
             steps = self._normalize_steps(loads(run["steps_json"], []))
             if not steps:
                 raise CoreError("至少需要一个步骤")
+            if not str(run["goal"] or "").strip():
+                raise CoreError("运行目标不能为空")
+            if run["worktree_mode"] not in {"per_step", "per_run"}:
+                raise CoreError("工作树策略只能是 per_step 或 per_run")
             repo = run["repo"]
+            if not repo or not os.path.isdir(self._repo_wsl(repo)):
+                raise CoreError("仓库不存在，无法启动")
             start_commit = self._resolve_start_commit(repo, run["base_ref"])
+            if not start_commit:
+                raise CoreError("无法解析起始提交，无法启动")
             created_ids: list[str] = []
             prev_id = None
             ts = now()
@@ -365,6 +379,21 @@ class Core:
         ]
         return task
 
+    def list_tasks(self, singles_only: bool = False) -> list[dict[str, Any]]:
+        if singles_only:
+            rows = self.db.query(
+                "SELECT * FROM tasks WHERE parent IS NULL ORDER BY created_at DESC"
+            )
+        else:
+            rows = self.db.query("SELECT * FROM tasks ORDER BY created_at DESC")
+        return [row_task(row) for row in rows]
+
+    def get_approval(self, approval_id: str) -> dict[str, Any]:
+        row = self.db.query_one("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,))
+        if not row:
+            raise CoreError("确认记录不存在", status=404)
+        return dict(row)
+
     def list_approvals(self, status: str | None = "pending") -> list[dict[str, Any]]:
         if status:
             rows = self.db.query(
@@ -377,8 +406,9 @@ class Core:
 
     # --- scheduler primitives ---
 
-    def recover_leases(self) -> list[str]:
+    def recover_leases(self, skip_ids: set[str] | None = None) -> list[str]:
         recovered: list[str] = []
+        skip_ids = skip_ids or set()
 
         def write(conn: sqlite3.Connection) -> None:
             ts = now()
@@ -393,6 +423,8 @@ class Core:
             ).fetchall()
             limit = int(self.cfg.get("lease_recovery_limit", 3))
             for row in rows:
+                if row["id"] in skip_ids:
+                    continue
                 count = int(row["lease_recovery_count"] or 0) + 1
                 if count > limit:
                     conn.execute(
@@ -503,7 +535,7 @@ class Core:
             ts = now()
             conn.execute(
                 """
-                UPDATE tasks SET status='running', input_commit=?, updated_at=?
+                UPDATE tasks SET status='running', input_commit=?, attempt=attempt+1, updated_at=?
                 WHERE id=?
                 """,
                 (input_commit, ts, task_id),
@@ -519,6 +551,9 @@ class Core:
         def write(conn: sqlite3.Connection) -> None:
             task = self._require_task(conn, task_id)
             if task["status"] not in {"claimed", "running"}:
+                return
+            incoming_attempt = result.get("attempt")
+            if incoming_attempt is not None and int(incoming_attempt) != int(task["attempt"] or 0):
                 return
             status = result.get("status") or "failed"
             ts = now()
@@ -561,6 +596,10 @@ class Core:
                     return
                 try:
                     resolve_commit(task["repo"], output_commit)
+                    if task["input_commit"] and not is_ancestor(
+                        as_wsl(task["repo"]), task["input_commit"], output_commit
+                    ):
+                        raise CoreError("output_commit 不是输入提交的后代，停止交接", code="worktree-conflict")
                 except CoreError as exc:
                     self._fail_or_retry(conn, task, "failed", "worktree-conflict", exc.message)
                     return
@@ -597,13 +636,17 @@ class Core:
         allowed = self.cfg.get("allowed_actors") or []
         if allowed and actor not in allowed:
             raise CoreError("决策者不在允许名单", code="forbidden", status=403)
+        expired_error: CoreError | None = None
 
         def write(conn: sqlite3.Connection) -> dict[str, Any]:
+            nonlocal expired_error
             row = conn.execute(
                 "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
             ).fetchone()
             if not row:
                 raise CoreError("确认记录不存在", status=404)
+            if row["status"] == "expired":
+                raise CoreError("确认已过期", code="expired", status=409)
             if row["status"] != "pending":
                 return dict(row)
             ts = now()
@@ -612,9 +655,18 @@ class Core:
                     "UPDATE approvals SET status='expired' WHERE approval_id=?",
                     (approval_id,),
                 )
-                raise CoreError("确认已过期", code="expired", status=409)
+                task = self._require_task(conn, row["task_id"])
+                self._reissue_if_waiting(conn, task)
+                expired_error = CoreError("确认已过期", code="expired", status=409)
+                return dict(
+                    conn.execute(
+                        "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+                    ).fetchone()
+                )
             expected = payload.get("content_version")
-            if expected and expected != row["content_version"]:
+            if not expected:
+                raise CoreError("缺少确认内容版本", code="conflict", status=409)
+            if expected != row["content_version"]:
                 raise CoreError("确认内容已变化", code="conflict", status=409)
             task = self._require_task(conn, row["task_id"])
             if int(task["revision"]) != int(row["task_revision"]):
@@ -622,7 +674,13 @@ class Core:
                     "UPDATE approvals SET status='expired' WHERE approval_id=?",
                     (approval_id,),
                 )
-                raise CoreError("步骤版本已变化", code="conflict", status=409)
+                self._reissue_if_waiting(conn, task)
+                expired_error = CoreError("步骤版本已变化", code="conflict", status=409)
+                return dict(
+                    conn.execute(
+                        "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+                    ).fetchone()
+                )
             conn.execute(
                 """
                 UPDATE approvals SET status=?, decided_by=?, decided_source=?, decided_at=?
@@ -659,7 +717,10 @@ class Core:
             ).fetchone()
             return dict(fresh)
 
-        return self.db.immediate(write)
+        decided = self.db.immediate(write)
+        if expired_error:
+            raise expired_error
+        return decided
 
     def expire_approvals(self) -> None:
         def write(conn: sqlite3.Connection) -> None:
@@ -672,30 +733,7 @@ class Core:
                 "SELECT * FROM tasks WHERE status = 'awaiting-approval'"
             ).fetchall()
             for task in waiting:
-                pending = conn.execute(
-                    "SELECT approval_id FROM approvals WHERE task_id = ? AND status = 'pending' LIMIT 1",
-                    (task["id"],),
-                ).fetchone()
-                if pending:
-                    continue
-                last = conn.execute(
-                    """
-                    SELECT * FROM approvals
-                    WHERE task_id = ? AND status = 'expired'
-                    ORDER BY created_at DESC LIMIT 1
-                    """,
-                    (task["id"],),
-                ).fetchone()
-                if not last:
-                    continue
-                self._await_approval(
-                    conn,
-                    task,
-                    timing=last["timing"],
-                    action=last["action"],
-                    summary=last["summary"],
-                    content=last["content_version"],
-                )
+                self._reissue_if_waiting(conn, task)
 
         self.db.immediate(write)
 
@@ -714,6 +752,15 @@ class Core:
                 return False
 
         return self.db.immediate(write)
+
+    def forget_inbound(self, platform: str, message_id: str) -> None:
+        def write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "DELETE FROM inbound WHERE platform = ? AND message_id = ?",
+                (platform, message_id),
+            )
+
+        self.db.immediate(write)
 
     def enqueue_notification(self, channel: str, payload: dict[str, Any]) -> None:
         def write(conn: sqlite3.Connection) -> None:
@@ -766,7 +813,16 @@ class Core:
                 push = "forbidden"
             constraints["push"] = push
             constraints.setdefault("allow_worktree_edit", True)
-            constraints.setdefault("timeout_minutes", self.cfg.get("default_timeout_minutes", 20))
+            timeout = constraints.get("timeout_minutes", self.cfg.get("default_timeout_minutes", 20))
+            try:
+                timeout = int(timeout)
+            except (TypeError, ValueError):
+                timeout = int(self.cfg.get("default_timeout_minutes", 20))
+            timeout = max(
+                int(self.cfg.get("timeout_min", 1)),
+                min(int(self.cfg.get("timeout_max", 180)), timeout),
+            )
+            constraints["timeout_minutes"] = timeout
             code_step = bool(step.get("code_step", constraints.get("code_step", True)))
             constraints["code_step"] = code_step
             normalized.append(
@@ -902,10 +958,16 @@ class Core:
             new_goal = self._step_goal(payload.get("goal") or run["goal"], step)
             changed = (
                 row["goal"] != new_goal
+                or row["step_name"] != step["name"]
                 or row["worker"] != step["worker"]
+                or (row["model"] or "auto") != (step.get("model") or "auto")
                 or bool(row["confirm_before"]) != step["confirm_before"]
                 or bool(row["confirm_after"]) != step["confirm_after"]
                 or bool(loads(row["constraints_json"], {}).get("code_step", True)) != step["code_step"]
+                or loads(row["acceptance_json"], []) != step["acceptance"]
+                or loads(row["checks_json"], []) != step["checks"]
+                or loads(row["constraints_json"], {}) != step["constraints"]
+                or loads(row["retry_policy_json"], None) != step.get("retry_policy")
                 or row["step_index"] != new_keys.index(step["key"])
             )
             if not changed:
@@ -1114,6 +1176,7 @@ class Core:
             "task_id": task["id"],
             "run_id": task["parent"],
             "summary": summary,
+            "content_version": version,
         }
         conn.execute(
             "INSERT INTO notifications(channel, payload, status, attempts, created_at) VALUES ('client', ?, 'pending', 0, ?)",
@@ -1192,12 +1255,41 @@ class Core:
             "parent": task["parent"],
             "step_name": task["step_name"],
             "resume": self._resume_token(conn, task),
+            "attempt": int(task.get("attempt") or 0),
             "continued": bool(
                 task.get("result")
                 or task.get("lease_recovery_count")
                 or task.get("error_message")
             ),
         }
+
+    def _reissue_if_waiting(self, conn: sqlite3.Connection, task: sqlite3.Row) -> None:
+        if task["status"] != "awaiting-approval":
+            return
+        pending = conn.execute(
+            "SELECT approval_id FROM approvals WHERE task_id = ? AND status = 'pending' LIMIT 1",
+            (task["id"],),
+        ).fetchone()
+        if pending:
+            return
+        last = conn.execute(
+            """
+            SELECT * FROM approvals
+            WHERE task_id = ? AND status = 'expired'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (task["id"],),
+        ).fetchone()
+        if not last:
+            return
+        self._await_approval(
+            conn,
+            task,
+            timing=last["timing"],
+            action=last["action"],
+            summary=last["summary"],
+            content=last["content_version"],
+        )
 
     def _resume_token(self, conn: sqlite3.Connection, task: dict[str, Any]) -> dict[str, Any] | None:
         row = conn.execute(

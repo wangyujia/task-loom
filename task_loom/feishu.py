@@ -25,6 +25,8 @@ class FeishuConnector:
     def handle_event(self, payload: dict[str, Any], source: str = "feishu") -> dict[str, Any]:
         if payload.get("type") == "url_verification":
             token = (self.cfg.get("feishu") or {}).get("verification_token") or ""
+            if self.enabled and not token:
+                return {"error": "verification token missing"}
             if token and payload.get("token") != token:
                 return {"error": "verification token mismatch"}
             return {"challenge": payload.get("challenge")}
@@ -48,21 +50,27 @@ class FeishuConnector:
         inserted = self.core.remember_inbound(source, str(message_id), str(session_id), str(sender), text or "")
         if not inserted:
             return {"ok": True, "deduped": True}
-        decision = parse_decision(text or "")
-        if decision:
-            approval = self.core.decide_approval(
-                decision["approval_id"],
-                {
-                    "decision": decision["decision"],
-                    "actor": sender,
-                    "source": source,
-                },
-            )
-            return {"ok": True, "approval": approval}
-        proposal = propose_envelope(text or "", self.cfg)
-        task = self.core.submit_single(proposal)
-        self.notify({"type": "task-created", "task_id": task["id"], "goal": task["goal"]})
-        return {"ok": True, "task": task}
+        try:
+            decision = parse_decision(text or "")
+            if decision:
+                approval = self.core.get_approval(decision["approval_id"])
+                decided = self.core.decide_approval(
+                    decision["approval_id"],
+                    {
+                        "decision": decision["decision"],
+                        "actor": sender,
+                        "source": source,
+                        "content_version": decision.get("content_version") or approval.get("content_version"),
+                    },
+                )
+                return {"ok": True, "approval": decided}
+            proposal = propose_envelope(text or "", self.cfg)
+            task = self.core.submit_single(proposal)
+            self.notify({"type": "task-created", "task_id": task["id"], "goal": task["goal"]})
+            return {"ok": True, "task": task}
+        except Exception:
+            self.core.forget_inbound(source, str(message_id))
+            raise
 
     def drain(self) -> None:
         for item in self.core.pending_notifications():
@@ -137,7 +145,8 @@ def _extract_text(content: Any) -> str:
 def _format_notice(payload: dict[str, Any]) -> str:
     if payload.get("type") == "approval":
         return (
-            f"待确认 {payload.get('approval_id')}: {payload.get('summary')}\n"
-            f"回复：同意 {payload.get('approval_id')}  或  拒绝 {payload.get('approval_id')}"
+            f"待确认 {payload.get('approval_id')} 内容 {payload.get('content_version')}: {payload.get('summary')}\n"
+            f"回复：同意 {payload.get('approval_id')} {payload.get('content_version')}  或  "
+            f"拒绝 {payload.get('approval_id')} {payload.get('content_version')}"
         )
     return json.dumps(payload, ensure_ascii=False)

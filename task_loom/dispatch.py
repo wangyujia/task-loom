@@ -34,6 +34,8 @@ def run_with_timeout(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=cwd,
         start_new_session=True,
     )
@@ -57,12 +59,36 @@ def run_with_timeout(
 
 
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    _kill_descendants(proc.pid)
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError, OSError):
         try:
             proc.kill()
         except OSError:
+            pass
+
+
+def _kill_descendants(pid: int) -> None:
+    try:
+        listed = subprocess.run(
+            ["ps", "-o", "pid=", "--ppid", str(pid)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return
+    for line in listed.stdout.splitlines():
+        child = line.strip()
+        if not child.isdigit():
+            continue
+        child_pid = int(child)
+        _kill_descendants(child_pid)
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
             pass
 
 
@@ -135,18 +161,35 @@ def run_checks(envelope: dict[str, Any], worktree_wsl: str | None) -> list[dict[
         if not command:
             evidence.append({"check": check, "ok": False, "output": "空检查"})
             continue
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=cwd if os.path.isdir(cwd) else None,
-            capture_output=True,
-            text=True,
-        )
-        evidence.append(
-            {
-                "check": command,
-                "ok": proc.returncode == 0,
-                "output": (proc.stdout + proc.stderr)[-2000:],
-            }
-        )
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=cwd if os.path.isdir(cwd) else None,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            evidence.append(
+                {
+                    "check": command,
+                    "ok": proc.returncode == 0,
+                    "output": (proc.stdout + proc.stderr)[-2000:],
+                }
+            )
+        except subprocess.TimeoutExpired as exc:
+            output = ""
+            if exc.stdout:
+                output += exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace")
+            if exc.stderr:
+                output += exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode("utf-8", "replace")
+            evidence.append(
+                {
+                    "check": command,
+                    "ok": False,
+                    "output": (output or "检查超时")[-2000:],
+                }
+            )
     return evidence

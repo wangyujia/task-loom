@@ -66,8 +66,10 @@ class Scheduler:
 
     def tick(self) -> None:
         self.core.expire_approvals()
-        self.core.recover_leases()
         self._reap()
+        with self._guard:
+            skip_ids = set(self._inflight)
+        self.core.recover_leases(skip_ids)
         while True:
             with self._guard:
                 if len(self._inflight) >= int(self.cfg.get("max_concurrent", 3)):
@@ -121,7 +123,10 @@ class Scheduler:
                         worktree = worktree_paths(self.cfg, envelope)[1]
                     except Exception:
                         worktree = as_wsl(envelope["repo"])
+                elif envelope.get("repo"):
+                    worktree = as_wsl(envelope["repo"])
                 result["acceptance_evidence"] = run_checks(envelope, worktree)
+            result["attempt"] = envelope.get("attempt")
             self.core.apply_result(task_id, result)
         finally:
             stop_renew.set()
@@ -134,6 +139,7 @@ class Scheduler:
                 try:
                     future.result()
                 except Exception as exc:
+                    task = self.core.get_task(task_id)
                     self.core.apply_result(
                         task_id,
                         {
@@ -143,6 +149,7 @@ class Scheduler:
                             "output_commit": None,
                             "approval_request": None,
                             "acceptance_evidence": [],
+                            "attempt": task.get("attempt"),
                             "error": {"type": "agent-error", "message": str(exc)},
                         },
                     )
