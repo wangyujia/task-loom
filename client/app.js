@@ -4,6 +4,7 @@ const state = {
   singles: [],
   currentRun: null,
   currentTask: null,
+  selectedAttempts: {},
   detailDirty: false,
 };
 
@@ -216,13 +217,65 @@ function artifactBlock(task) {
     ? `<div class="muted">失败原因: ${escapeHtml(task.error_type || "")} ${escapeHtml(task.error_message)}</div>`
     : "";
   const commits = `<div class="muted">输入 ${escapeHtml(task.input_commit || "无")} · 输出 ${escapeHtml(task.output_commit || "无")}</div>`;
-  const blocks = ["summary", "log", "diff"].map((key) => {
+  const blocks = ["prompt", "summary", "log", "diff"].map((key) => {
     if (!texts[key]) {
       return "";
     }
     return `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>`;
   }).join("");
-  return `${error}${commits}${blocks}`;
+  return `${error}${commits}${historyBlock(task)}${blocks}`;
+}
+
+function historyBlock(task) {
+  const attempts = task.attempts || [];
+  const events = task.events || [];
+  if (!attempts.length && !events.length) {
+    return "";
+  }
+  const attemptButtons = attempts.map((item) => {
+    const selected = Number(state.selectedAttempts[task.id]) === Number(item.attempt) ? "primary" : "";
+    return `<button type="button" class="attempt-pick ${selected}" data-task="${escapeAttr(task.id)}" data-attempt="${escapeAttr(item.attempt)}">第 ${escapeHtml(item.attempt)} 次 · ${escapeHtml(item.status)}</button>`;
+  }).join("");
+  const timeline = events.map((item) => {
+    return `<div class="muted">${escapeHtml(item.kind)} · ${escapeHtml(item.detail || "")}</div>`;
+  }).join("");
+  const fork = task.status === "completed" && task.output_commit
+    ? `<button type="button" class="fork-task" data-task="${escapeAttr(task.id)}">从这次提交 fork</button>`
+    : "";
+  return `<div class="history">${attemptButtons}${timeline}${fork}</div>`;
+}
+
+function bindHistoryActions(root) {
+  root.querySelectorAll(".attempt-pick").forEach((button) => {
+    button.onclick = async () => {
+      try {
+        clearError();
+        const taskId = button.dataset.task;
+        const attempt = button.dataset.attempt;
+        state.selectedAttempts[taskId] = Number(attempt);
+        await showAttempt(taskId, Number(attempt), button.closest(".step") || document.getElementById("detail"));
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
+  root.querySelectorAll(".fork-task").forEach((button) => {
+    button.onclick = async () => {
+      try {
+        clearError();
+        const taskId = button.dataset.task;
+        const attempt = state.selectedAttempts[taskId];
+        const task = await api(`/api/tasks/${taskId}/fork`, {
+          method: "POST",
+          body: JSON.stringify(attempt ? { attempt } : {}),
+        });
+        await refresh();
+        await openTask(task.id);
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
 }
 
 async function openRun(runId, options) {
@@ -273,6 +326,8 @@ async function openRun(runId, options) {
     ` : ""}
     <pre>${escapeHtml(JSON.stringify(run.approvals || [], null, 2))}</pre>
   `;
+  bindHistoryActions(detail);
+  await restoreAttemptViews(detail);
   const form = document.getElementById("edit-run");
   if (form) {
     form.addEventListener("input", () => {
@@ -316,6 +371,38 @@ async function openRun(runId, options) {
   }
 }
 
+async function showAttempt(taskId, attempt, host) {
+  const detail = await api(`/api/tasks/${taskId}/attempts/${attempt}`);
+  const box = host.querySelector(".attempt-view") || document.createElement("div");
+  box.className = "attempt-view";
+  box.dataset.task = taskId;
+  box.dataset.attempt = String(attempt);
+  box.innerHTML = artifactBlock({
+    artifact_texts: detail.artifact_texts || {},
+    input_commit: detail.input_commit,
+    output_commit: detail.output_commit,
+    error_type: detail.error_type,
+    error_message: detail.error_message,
+    attempts: [],
+    events: [],
+  });
+  if (!host.querySelector(".attempt-view")) {
+    host.appendChild(box);
+  }
+}
+
+async function restoreAttemptViews(root) {
+  const buttons = [...root.querySelectorAll(".attempt-pick")];
+  for (const button of buttons) {
+    const taskId = button.dataset.task;
+    const attempt = Number(button.dataset.attempt);
+    if (Number(state.selectedAttempts[taskId]) !== attempt) {
+      continue;
+    }
+    await showAttempt(taskId, attempt, button.closest(".step") || document.getElementById("detail"));
+  }
+}
+
 async function openTask(taskId) {
   const task = await api(`/api/tasks/${taskId}`);
   state.currentTask = task;
@@ -334,6 +421,8 @@ async function openTask(taskId) {
     ${artifactBlock(task)}
     <pre>${escapeHtml(JSON.stringify(task.approvals || [], null, 2))}</pre>
   `;
+  bindHistoryActions(detail);
+  await restoreAttemptViews(detail);
 }
 
 function tasksToSteps(tasks) {

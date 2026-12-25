@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from task_loom.errors import CoreError
+from tloom.errors import CoreError
 from tests.helpers import drain, make_env, make_repo
 
 
@@ -130,7 +130,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.core.get_task(task["id"])["status"], "ready")
 
     def test_feishu_dedup(self) -> None:
-        from task_loom.feishu import FeishuConnector
+        from tloom.feishu import FeishuConnector
 
         feishu = FeishuConnector(self.core, self.cfg)
         payload = {"message_id": "m1", "text": "做一件事", "sender": "u1", "session_id": "s1"}

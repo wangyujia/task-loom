@@ -8,10 +8,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from task_loom.core import Core
-from task_loom.errors import CoreError
-from task_loom.feishu import FeishuConnector
-from task_loom.intelligence import propose_envelope
+from tloom.core import Core
+from tloom.errors import CoreError
+from tloom.feishu import FeishuConnector
+from tloom.history import read_texts
+from tloom.intelligence import propose_envelope
 
 
 CLIENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "client"))
@@ -32,7 +33,7 @@ def make_handler(core: Core, feishu: FeishuConnector):
                 if parsed.path in {"/app.js", "/styles.css"}:
                     return self._file(parsed.path.lstrip("/"), _mime(parsed.path))
                 if parsed.path == "/api/health":
-                    return self._json({"ok": True, "service": "task-loom"})
+                    return self._json({"ok": True, "service": "tloom"})
                 if parsed.path == "/api/templates":
                     return self._json(core.list_templates())
                 if parsed.path.startswith("/api/templates/"):
@@ -50,7 +51,14 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     singles = (query.get("singles") or ["1"])[0] != "0"
                     return self._json(core.list_tasks(singles_only=singles))
                 if parsed.path.startswith("/api/tasks/"):
-                    task = core.get_task(parsed.path.split("/")[3])
+                    parts = parsed.path.split("/")
+                    task_id = parts[3]
+                    if len(parts) >= 6 and parts[4] == "attempts":
+                        return self._json(core.get_attempt(task_id, int(parts[5])))
+                    if len(parts) >= 5 and parts[4] == "attempts":
+                        core.get_task(task_id)
+                        return self._json(core.list_attempts(task_id))
+                    task = core.get_task(task_id)
                     task["artifact_texts"] = _read_artifacts(task.get("artifacts") or {})
                     return self._json(task)
                 if parsed.path == "/api/approvals":
@@ -80,6 +88,9 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     text = body.get("text")
                     payload = propose_envelope(text, core.cfg) if text else body
                     return self._json(core.submit_single(payload), 201)
+                if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/fork"):
+                    task_id = parsed.path.split("/")[3]
+                    return self._json(core.fork_task(task_id, body), 201)
                 if parsed.path.startswith("/api/approvals/") and parsed.path.endswith("/decide"):
                     approval_id = parsed.path.split("/")[3]
                     body.setdefault("actor", "local-user")
@@ -153,17 +164,7 @@ def serve(core: Core, feishu: FeishuConnector, host: str, port: int) -> Threadin
 
 
 def _read_artifacts(artifacts: dict[str, Any]) -> dict[str, str]:
-    texts: dict[str, str] = {}
-    for key in ("summary", "log", "diff"):
-        path = artifacts.get(key)
-        if not path or not os.path.isfile(path):
-            continue
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                texts[key] = fh.read()[-8000:]
-        except OSError:
-            continue
-    return texts
+    return read_texts(artifacts)
 
 
 def _mime(path: str) -> str:

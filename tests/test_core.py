@@ -6,7 +6,7 @@ import sys
 import time
 import unittest
 
-from task_loom.errors import CoreError
+from tloom.errors import CoreError
 from tests.helpers import make_env
 
 
@@ -128,7 +128,7 @@ class CoreStateMachineTest(unittest.TestCase):
             [
                 sys.executable,
                 "-m",
-                "task_loom",
+                "tloom",
                 "serve",
                 "--db",
                 self.cfg["db_path"],
@@ -151,7 +151,7 @@ class CoreStateMachineTest(unittest.TestCase):
                 [
                     sys.executable,
                     "-m",
-                    "task_loom",
+                    "tloom",
                     "serve",
                     "--db",
                     self.cfg["db_path"],

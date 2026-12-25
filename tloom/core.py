@@ -10,11 +10,22 @@ import sqlite3
 import uuid
 from typing import Any
 
-from task_loom.db import Database, dumps, loads, now, row_run, row_task, row_template
-from task_loom.errors import CoreError
-from task_loom.intelligence import sanitize_proposal
-from task_loom.paths import as_wsl
-from task_loom.worktree import is_ancestor, resolve_commit
+from tloom.adapter_main import build_prompt
+from tloom.db import Database, dumps, loads, now, row_run, row_task, row_template
+from tloom.errors import CoreError
+from tloom.history import (
+    attempt_dir,
+    attempt_paths,
+    ensure_attempt_files,
+    files_exist,
+    read_texts,
+    row_attempt,
+    write_json,
+    write_text,
+)
+from tloom.intelligence import sanitize_proposal
+from tloom.paths import as_wsl
+from tloom.worktree import is_ancestor, resolve_commit
 
 
 TERMINAL = {"completed", "failed", "timeout", "cancelled"}
@@ -377,6 +388,8 @@ class Core:
                 (task_id,),
             )
         ]
+        task["attempts"] = self.list_attempts(task_id)
+        task["events"] = self.list_events(task_id)
         return task
 
     def list_tasks(self, singles_only: bool = False) -> list[dict[str, Any]]:
@@ -447,8 +460,16 @@ class Core:
                         (count, ts, row["id"]),
                     )
                 recovered.append(row["id"])
+                self._close_attempt(
+                    conn,
+                    row,
+                    "failed" if count > limit else "incomplete",
+                    error_type="lease-exhausted" if count > limit else "lease-recovered",
+                    error_message="租约收回次数超限" if count > limit else "租约到期，尝试未完成",
+                )
                 if row["parent"]:
                     self._refresh_run(conn, row["parent"])
+            self._recover_open_attempts(conn)
 
         self.db.immediate(write)
         return recovered
@@ -490,6 +511,7 @@ class Core:
             fresh = conn.execute("SELECT * FROM tasks WHERE id = ?", (chosen["id"],)).fetchone()
             if not fresh or fresh["status"] != "claimed":
                 return None
+            self._add_event(conn, fresh, "claim", "任务已领取")
             return row_task(fresh)
 
         return self.db.immediate(write)
@@ -543,7 +565,9 @@ class Core:
             if task["parent"]:
                 self._refresh_run(conn, task["parent"])
             fresh = row_task(self._require_task(conn, task_id))
-            return {"action": "dispatch", "task": fresh, "envelope": self._envelope(conn, fresh)}
+            envelope = self._envelope(conn, fresh)
+            self._open_attempt(conn, fresh, envelope)
+            return {"action": "dispatch", "task": fresh, "envelope": envelope}
 
         return self.db.immediate(write)
 
@@ -562,9 +586,11 @@ class Core:
                 (dumps(result), ts, task_id),
             )
             task = self._require_task(conn, task_id)
+            artifacts = self._finalize_attempt_files(task, result)
             if status == "timeout":
                 error = result.get("error") or {}
                 self._fail_or_retry(conn, task, "timeout", "timeout", error.get("message") or "执行超时")
+                self._sync_attempt_status(conn, task_id)
                 return
             if status == "awaiting-approval":
                 request = result.get("approval_request") or {}
@@ -576,6 +602,7 @@ class Core:
                     summary=str(request.get("summary") or "执行中需要确认"),
                     content=str(request.get("content_version") or content_version(request)),
                 )
+                self._sync_attempt_status(conn, task_id)
                 return
             if status != "success":
                 error = result.get("error") or {}
@@ -586,13 +613,15 @@ class Core:
                     str(error.get("type") or "agent-error"),
                     str(error.get("message") or "执行失败"),
                 )
+                self._sync_attempt_status(conn, task_id)
                 return
             output_commit = result.get("output_commit")
-            artifacts = result.get("artifacts") or {}
+            artifacts = artifacts or result.get("artifacts") or {}
             constraints = loads(task["constraints_json"], {})
             if constraints.get("code_step", True) and task["repo"]:
                 if not output_commit:
                     self._fail_or_retry(conn, task, "failed", "worktree-conflict", "缺少 output_commit，停止交接")
+                    self._sync_attempt_status(conn, task_id)
                     return
                 try:
                     resolve_commit(task["repo"], output_commit)
@@ -602,6 +631,7 @@ class Core:
                         raise CoreError("output_commit 不是输入提交的后代，停止交接", code="worktree-conflict")
                 except CoreError as exc:
                     self._fail_or_retry(conn, task, "failed", "worktree-conflict", exc.message)
+                    self._sync_attempt_status(conn, task_id)
                     return
             conn.execute(
                 """
@@ -610,6 +640,7 @@ class Core:
                 """,
                 (output_commit, dumps(artifacts or loads(task["artifacts_json"], {})), ts, task_id),
             )
+            self._record_attempt_output(conn, task, output_commit, artifacts)
             task = self._require_task(conn, task_id)
             if task["confirm_after"] and not self._approved(conn, task, "after", "review"):
                 self._await_approval(
@@ -619,8 +650,10 @@ class Core:
                     action="review",
                     summary=f"复核步骤「{task['step_name'] or task['id']}」的产物",
                 )
+                self._sync_attempt_status(conn, task_id)
                 return
             self._accept_or_complete(conn, task, result)
+            self._sync_attempt_status(conn, task_id)
 
         self.db.immediate(write)
         return self.get_task(task_id)
@@ -688,6 +721,12 @@ class Core:
                 """,
                 (decision, actor, source, ts, approval_id),
             )
+            self._add_event(
+                conn,
+                task,
+                "approval",
+                f"{row['timing']} {row['action']} {decision}",
+            )
             if decision == "rejected":
                 conn.execute(
                     """
@@ -712,6 +751,7 @@ class Core:
                     self._accept_or_complete(conn, self._require_task(conn, task["id"]), result)
             if task["parent"]:
                 self._refresh_run(conn, task["parent"])
+            self._sync_attempt_status(conn, task["id"])
             fresh = conn.execute(
                 "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
             ).fetchone()
@@ -900,8 +940,9 @@ class Core:
               depends_on, inputs, worker, model, constraints_json, acceptance_json, checks_json,
               artifacts_json, retry_policy_json, retry_remaining, status, revision, first_claimed_at,
               leased_until, lease_recovery_count, input_commit, output_commit, confirm_before,
-              confirm_after, error_type, error_message, result_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, 0, ?, NULL, ?, ?, ?, ?, NULL, ?, ?)
+              confirm_after, error_type, error_message, result_json, forked_from_task_id,
+              forked_from_attempt, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, 0, ?, NULL, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -929,10 +970,19 @@ class Core:
                 1 if payload.get("confirm_after") else 0,
                 error_type,
                 error_message,
+                payload.get("forked_from_task_id"),
+                payload.get("forked_from_attempt"),
                 ts,
                 ts,
             ),
         )
+        if payload.get("forked_from_task_id"):
+            self._add_event(
+                conn,
+                {"id": task_id, "parent": payload.get("parent"), "attempt": 0},
+                "fork",
+                f"从 {payload.get('forked_from_task_id')}#{payload.get('forked_from_attempt')} 分出",
+            )
 
     def _edit_unstarted(self, conn: sqlite3.Connection, run: sqlite3.Row, payload: dict[str, Any]) -> None:
         incoming = payload.get("steps")
@@ -1085,6 +1135,18 @@ class Core:
     ) -> None:
         remaining = task["retry_remaining"]
         ts = now()
+        retrying = remaining is not None and int(remaining) > 0 and error_type != "dependency-failed"
+        self._close_attempt(
+            conn,
+            task,
+            terminal_status,
+            error_type=error_type,
+            error_message=message,
+        )
+        if retrying:
+            self._add_event(conn, task, "retry", message)
+        else:
+            self._add_event(conn, task, "fail", message)
         if remaining is not None and int(remaining) > 0 and error_type != "dependency-failed":
             conn.execute(
                 """
@@ -1256,6 +1318,8 @@ class Core:
             "step_name": task["step_name"],
             "resume": self._resume_token(conn, task),
             "attempt": int(task.get("attempt") or 0),
+            "forked_from_task_id": task.get("forked_from_task_id"),
+            "forked_from_attempt": task.get("forked_from_attempt"),
             "continued": bool(
                 task.get("result")
                 or task.get("lease_recovery_count")
@@ -1390,6 +1454,9 @@ class Core:
             },
         }
         if include_steps:
+            for task in tasks:
+                task["attempts"] = self.list_attempts(task["id"])
+                task["events"] = self.list_events(task["id"])
             view["tasks"] = tasks
             view["approvals"] = [
                 dict(row)
@@ -1420,6 +1487,339 @@ class Core:
         return base
 
     def _repo_wsl(self, repo: str) -> str:
-        from task_loom.paths import as_wsl
+        from tloom.paths import as_wsl
 
         return as_wsl(repo)
+
+    def list_attempts(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM attempts WHERE task_id = ? ORDER BY attempt",
+            (task_id,),
+        )
+        return [row_attempt(row) for row in rows]
+
+    def list_events(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self.db.query(
+            "SELECT * FROM events WHERE task_id = ? ORDER BY created_at, id",
+            (task_id,),
+        )
+        return [dict(row) for row in rows]
+
+    def get_attempt(self, task_id: str, attempt: int) -> dict[str, Any]:
+        self.get_task(task_id)
+        row = self.db.query_one(
+            "SELECT * FROM attempts WHERE task_id = ? AND attempt = ?",
+            (task_id, int(attempt)),
+        )
+        if not row:
+            raise CoreError("尝试记录不存在", status=404)
+        item = row_attempt(row)
+        item["artifact_texts"] = read_texts(item.get("artifacts") or {})
+        return item
+
+    def fork_task(self, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        source = self.get_task(task_id)
+        if source["status"] != "completed":
+            raise CoreError("只有已完成的步骤可以 fork")
+        requested = payload.get("attempt")
+        if requested is not None:
+            attempt_no = int(requested)
+            row = self.db.query_one(
+                "SELECT * FROM attempts WHERE task_id = ? AND attempt = ?",
+                (task_id, attempt_no),
+            )
+            if not row:
+                raise CoreError("指定的尝试不存在")
+            attempt = row_attempt(row)
+            output_commit = attempt.get("output_commit")
+            if not output_commit:
+                raise CoreError("指定的尝试没有可交接提交，不能 fork")
+            artifacts = attempt.get("artifacts") or {}
+        else:
+            attempt_no = int(source.get("attempt") or 0)
+            attempt = None
+            if attempt_no:
+                row = self.db.query_one(
+                    "SELECT * FROM attempts WHERE task_id = ? AND attempt = ?",
+                    (task_id, attempt_no),
+                )
+                if row:
+                    attempt = row_attempt(row)
+            output_commit = (attempt or {}).get("output_commit") or source.get("output_commit")
+            artifacts = (attempt or {}).get("artifacts") or source.get("artifacts") or {}
+        if not output_commit:
+            raise CoreError("源步骤没有可交接提交，不能 fork")
+        proposal = sanitize_proposal(
+            {
+                "goal": payload.get("goal") or source["goal"],
+                "repo": source.get("repo"),
+                "base_ref": output_commit,
+                "worker": payload.get("worker") or source.get("worker"),
+                "model": source.get("model"),
+                "constraints": source.get("constraints") or {},
+                "acceptance": source.get("acceptance") or [],
+                "checks": source.get("checks") or [],
+                "inputs": [
+                    {
+                        "task_id": source["id"],
+                        "attempt": attempt_no,
+                        "output_commit": output_commit,
+                        "artifacts": artifacts,
+                    }
+                ],
+                "worktree_mode": "per_step",
+                "confirm_before": source.get("confirm_before"),
+                "confirm_after": source.get("confirm_after"),
+                "retry_policy": source.get("retry_policy"),
+            },
+            self.cfg,
+        )
+        new_id_value = new_id("task")
+
+        def write(conn: sqlite3.Connection) -> None:
+            self._insert_task(
+                conn,
+                {
+                    **proposal,
+                    "id": new_id_value,
+                    "parent": None,
+                    "step_name": payload.get("step_name") or "fork 任务",
+                    "code_step": (source.get("constraints") or {}).get("code_step", True),
+                    "input_commit": output_commit,
+                    "artifacts": artifacts,
+                    "forked_from_task_id": source["id"],
+                    "forked_from_attempt": attempt_no,
+                },
+            )
+            self._add_event(conn, source, "fork", f"分出新任务 {new_id_value}")
+
+        self.db.immediate(write)
+        return self.get_task(new_id_value)
+
+    def _open_attempt(
+        self,
+        conn: sqlite3.Connection,
+        task: dict[str, Any],
+        envelope: dict[str, Any],
+    ) -> None:
+        attempt = int(task.get("attempt") or 0)
+        directory = attempt_dir(self.cfg, task, attempt)
+        paths = attempt_paths(directory)
+        write_text(paths["prompt"], build_prompt(envelope, None))
+        artifacts = {
+            "prompt": paths["prompt"],
+            "log": paths["log"],
+            "summary": paths["summary"],
+            "diff": paths["diff"],
+            "meta": paths["meta"],
+            "dir": directory,
+        }
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO attempts(
+              task_id, attempt, status, started_at, ended_at, error_type, error_message,
+              input_commit, output_commit, artifact_dir, prompt_path, artifacts_json
+            ) VALUES (?, ?, 'running', ?, NULL, NULL, NULL, ?, NULL, ?, ?, ?)
+            """,
+            (
+                task["id"],
+                attempt,
+                now(),
+                task.get("input_commit"),
+                directory,
+                paths["prompt"],
+                dumps(artifacts),
+            ),
+        )
+        conn.execute(
+            "UPDATE tasks SET artifacts_json=?, updated_at=? WHERE id=?",
+            (dumps(artifacts), now(), task["id"]),
+        )
+        task["artifacts"] = artifacts
+        envelope["artifacts"] = artifacts
+        self._add_event(conn, task, "dispatch", f"开始第 {attempt} 次尝试")
+
+    def _finalize_attempt_files(self, task: sqlite3.Row, result: dict[str, Any]) -> dict[str, Any]:
+        attempt = int(task["attempt"] or 0)
+        if attempt <= 0:
+            return result.get("artifacts") or {}
+        directory = attempt_dir(self.cfg, task, attempt)
+        error = result.get("error") or {}
+        paths = ensure_attempt_files(directory, str(error.get("message") or ""))
+        meta = {
+            "task_id": task["id"],
+            "attempt": attempt,
+            "worker": task["worker"],
+            "input_commit": task["input_commit"],
+            "output_commit": result.get("output_commit"),
+            "exit_code": result.get("exit_code"),
+            "status": result.get("status"),
+        }
+        if not os.path.isfile(paths["meta"]) or os.path.getsize(paths["meta"]) <= 3:
+            write_json(paths["meta"], meta)
+        artifacts = {
+            "prompt": paths["prompt"],
+            "log": paths["log"],
+            "summary": paths["summary"],
+            "diff": paths["diff"],
+            "meta": paths["meta"],
+            "dir": directory,
+        }
+        result["artifacts"] = artifacts
+        return artifacts
+
+    def _record_attempt_output(
+        self,
+        conn: sqlite3.Connection,
+        task: sqlite3.Row,
+        output_commit: str | None,
+        artifacts: dict[str, Any] | None,
+    ) -> None:
+        attempt = int(task["attempt"] or 0)
+        if attempt <= 0:
+            return
+        row = conn.execute(
+            "SELECT * FROM attempts WHERE task_id = ? AND attempt = ?",
+            (task["id"], attempt),
+        ).fetchone()
+        if not row:
+            return
+        conn.execute(
+            """
+            UPDATE attempts SET output_commit=?, artifacts_json=?
+            WHERE task_id=? AND attempt=?
+            """,
+            (
+                output_commit or row["output_commit"],
+                dumps(artifacts or loads(row["artifacts_json"], {})),
+                task["id"],
+                attempt,
+            ),
+        )
+
+    def _sync_attempt_status(self, conn: sqlite3.Connection, task_id: str) -> None:
+        task = self._require_task(conn, task_id)
+        mapped = {
+            "completed": "completed",
+            "failed": "failed",
+            "timeout": "timeout",
+            "cancelled": "cancelled",
+            "awaiting-approval": "awaiting-approval",
+            "ready": None,
+            "running": "running",
+            "claimed": "running",
+        }.get(task["status"])
+        if not mapped:
+            return
+        self._close_attempt(
+            conn,
+            task,
+            mapped,
+            output_commit=task["output_commit"],
+            artifacts=loads(task["artifacts_json"], {}),
+            error_type=task["error_type"],
+            error_message=task["error_message"],
+            keep_open=mapped in {"running", "awaiting-approval"},
+        )
+
+    def _close_attempt(
+        self,
+        conn: sqlite3.Connection,
+        task: sqlite3.Row | dict[str, Any],
+        status: str,
+        output_commit: str | None = None,
+        artifacts: dict[str, Any] | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+        keep_open: bool = False,
+    ) -> None:
+        attempt = int(task["attempt"] or 0)
+        if attempt <= 0:
+            return
+        row = conn.execute(
+            "SELECT * FROM attempts WHERE task_id = ? AND attempt = ?",
+            (task["id"], attempt),
+        ).fetchone()
+        if not row or row["status"] not in {"running", "awaiting-approval"}:
+            return
+        directory = row["artifact_dir"] or attempt_dir(self.cfg, task, attempt)
+        if status == "completed" and not files_exist(directory):
+            ensure_attempt_files(directory)
+        stored = artifacts or loads(row["artifacts_json"], {})
+        conn.execute(
+            """
+            UPDATE attempts SET status=?, ended_at=?, error_type=?, error_message=?,
+              output_commit=?, artifacts_json=?
+            WHERE task_id=? AND attempt=?
+            """,
+            (
+                status,
+                None if keep_open else now(),
+                error_type,
+                error_message,
+                output_commit or row["output_commit"],
+                dumps(stored),
+                task["id"],
+                attempt,
+            ),
+        )
+
+    def _recover_open_attempts(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT * FROM attempts WHERE status IN ('running', 'awaiting-approval')"
+        ).fetchall()
+        for row in rows:
+            task = conn.execute("SELECT * FROM tasks WHERE id = ?", (row["task_id"],)).fetchone()
+            if task and task["status"] in {"claimed", "running"}:
+                continue
+            if task and task["status"] == "awaiting-approval":
+                if row["status"] == "running":
+                    conn.execute(
+                        """
+                        UPDATE attempts SET status='awaiting-approval'
+                        WHERE task_id=? AND attempt=? AND status='running'
+                        """,
+                        (row["task_id"], row["attempt"]),
+                    )
+                continue
+            directory = row["artifact_dir"]
+            status = "incomplete"
+            if directory and files_exist(directory) and task and task["status"] == "completed":
+                status = "completed"
+            conn.execute(
+                """
+                UPDATE attempts SET status=?, ended_at=?, error_type=?, error_message=?
+                WHERE task_id=? AND attempt=? AND status IN ('running', 'awaiting-approval')
+                """,
+                (
+                    status,
+                    now(),
+                    None if status == "completed" else "incomplete",
+                    None if status == "completed" else "重启后发现未完成尝试",
+                    row["task_id"],
+                    row["attempt"],
+                ),
+            )
+
+    def _add_event(
+        self,
+        conn: sqlite3.Connection,
+        task: sqlite3.Row | dict[str, Any],
+        kind: str,
+        detail: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO events(task_id, run_id, attempt, kind, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task["id"],
+                task["parent"],
+                int(task["attempt"] or 0) if "attempt" in task.keys() else 0,
+                kind,
+                detail,
+                now(),
+            ),
+        )

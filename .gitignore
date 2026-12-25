@@ -7,7 +7,7 @@ dist/
 build/
 *.db
 *.db-journal
-.task-loom-test/
-.task-loom-runtime/
-task-loom.exe
-client/host/task-loom-host.exe
+.tloom-test/
+.tloom-runtime/
+tloom.exe
+client/host/tloom-host.exe

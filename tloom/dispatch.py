@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from task_loom.paths import as_wsl
+from tloom.paths import as_wsl
 
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -105,7 +105,7 @@ def dispatch(envelope: dict[str, Any], cfg: dict[str, Any], timeout_seconds: flo
             "acceptance_evidence": [],
             "error": {"type": "cli-unavailable", "message": f"找不到 adapter: {script}"},
         }
-    with tempfile.TemporaryDirectory(prefix="task-loom-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tloom-") as tmp:
         env_path = os.path.join(tmp, "envelope.json")
         result_path = os.path.join(tmp, "result.json")
         with open(env_path, "w", encoding="utf-8") as fh:

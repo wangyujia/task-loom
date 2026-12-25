@@ -20,7 +20,7 @@ import (
 )
 
 func main() {
-	rootFlag := flag.String("root", "", "task-loom 仓库根目录")
+	rootFlag := flag.String("root", "", "tloom 仓库根目录")
 	pageFlag := flag.String("url", "http://127.0.0.1:7420/", "本机核心地址")
 	flag.Parse()
 
@@ -33,7 +33,7 @@ func main() {
 		exitf("%v", err)
 	}
 	if !isRepoRoot(root) {
-		exitf("找不到 task-loom 仓库: %s", root)
+		exitf("找不到 tloom 仓库: %s", root)
 	}
 	if err := ensureCore(root, page); err != nil {
 		exitf("%v", err)
@@ -64,7 +64,7 @@ func ensureCore(root string, page *url.URL) error {
 	if err != nil {
 		return err
 	}
-	script := fmt.Sprintf("cd '%s' && exec python3 -m task_loom serve --port %s", wslRoot, page.Port())
+	script := fmt.Sprintf("cd '%s' && exec python3 -m tloom serve --port %s", wslRoot, page.Port())
 	cmd := exec.Command("wsl.exe", "-e", "bash", "-lc", script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
@@ -100,7 +100,7 @@ func coreHealthy(health string) bool {
 }
 
 func openWindow(page string) error {
-	dataPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "task-loom-webview2")
+	dataPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "tloom-webview2")
 	if err := os.MkdirAll(dataPath, 0o755); err != nil {
 		return err
 	}
@@ -109,7 +109,7 @@ func openWindow(page string) error {
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview2.WindowOptions{
-			Title:  "task-loom",
+			Title:  "tloom",
 			Width:  1280,
 			Height: 840,
 			Center: true,
@@ -193,7 +193,7 @@ func alert(msg string) {
 	if err != nil {
 		return
 	}
-	title, err := syscall.UTF16PtrFromString("task-loom")
+	title, err := syscall.UTF16PtrFromString("tloom")
 	if err != nil {
 		return
 	}

@@ -82,6 +82,15 @@ button.primary { background: #3a2d1c; border-color: var(--accent); }
   max-height: 180px;
   overflow: auto;
 }
+.history {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.history button {
+  text-align: left;
+}
 .steps { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .step { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; align-items: start; }
 pre { white-space: pre-wrap; color: var(--muted); }

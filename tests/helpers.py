@@ -5,14 +5,14 @@ import subprocess
 import tempfile
 from typing import Any
 
-from task_loom.config import load_config
-from task_loom.core import Core
-from task_loom.db import Database
-from task_loom.scheduler import Scheduler
+from tloom.config import load_config
+from tloom.core import Core
+from tloom.db import Database
+from tloom.scheduler import Scheduler
 
 
 def make_env(adapter_mode: str = "mock") -> tuple[Core, dict[str, Any], str]:
-    root = tempfile.mkdtemp(prefix="task-loom-test-", dir="/tmp")
+    root = tempfile.mkdtemp(prefix="tloom-test-", dir="/tmp")
     cfg = load_config(
         {
             "db_path": os.path.join(root, "tasks.db"),
@@ -41,9 +41,9 @@ def make_repo(root: str, name: str = "demo") -> str:
         [
             "git",
             "-c",
-            "user.name=task-loom",
+            "user.name=tloom",
             "-c",
-            "user.email=task-loom@local",
+            "user.email=tloom@local",
             "commit",
             "-m",
             "init",

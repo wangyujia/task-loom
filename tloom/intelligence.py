@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any
 
-from task_loom.errors import CoreError
+from tloom.errors import CoreError
 
 
 ALLOWED_PUSH = {"forbidden", "approval-required"}

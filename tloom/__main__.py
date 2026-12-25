@@ -1,4 +1,4 @@
-"""CLI entry: python3 -m task_loom serve|claim-once|recover."""
+"""CLI entry: python3 -m tloom serve|claim-once|recover."""
 
 from __future__ import annotations
 
@@ -7,16 +7,16 @@ import json
 import sys
 import threading
 
-from task_loom.api import serve
-from task_loom.config import load_config
-from task_loom.core import Core
-from task_loom.db import Database
-from task_loom.feishu import FeishuConnector
-from task_loom.scheduler import Scheduler
+from tloom.api import serve
+from tloom.config import load_config, migrate_legacy_home
+from tloom.core import Core
+from tloom.db import Database
+from tloom.feishu import FeishuConnector
+from tloom.scheduler import Scheduler
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="task-loom")
+    parser = argparse.ArgumentParser(prog="tloom")
     parser.add_argument("command", choices=["serve", "recover", "templates"])
     parser.add_argument("--db")
     parser.add_argument("--lock")
@@ -36,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
         overrides["listen_port"] = args.port
     if args.adapter_mode:
         overrides["adapter_mode"] = args.adapter_mode
+    if not args.db and not args.lock:
+        migrate_legacy_home()
     cfg = load_config(overrides)
     db = Database(cfg["db_path"])
     core = Core(db, cfg)
@@ -68,7 +70,7 @@ def main(argv: list[str] | None = None) -> int:
     threading.Thread(target=drain, daemon=True).start()
     httpd = serve(core, feishu, cfg["listen_host"], int(cfg["listen_port"]))
     print(
-        f"task-loom listening on http://127.0.0.1:{cfg['listen_port']} db={cfg['db_path']}",
+        f"tloom listening on http://127.0.0.1:{cfg['listen_port']} db={cfg['db_path']}",
         flush=True,
     )
     try:

@@ -9,9 +9,10 @@ import subprocess
 import sys
 from typing import Any
 
-from task_loom.dispatch import run_checks, run_with_timeout
-from task_loom.paths import as_win, as_win_accessible, as_wsl, is_windows_path
-from task_loom.worktree import (
+from tloom.dispatch import run_checks, run_with_timeout
+from tloom.history import attempt_paths, write_json, write_text
+from tloom.paths import as_win, as_win_accessible, as_wsl, is_windows_path
+from tloom.worktree import (
     assert_output_commit,
     collect_diff,
     commit_if_needed,
@@ -71,9 +72,10 @@ def main(argv: list[str]) -> int:
 def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     artifacts_dir = _artifact_dir(cfg, envelope)
     os.makedirs(artifacts_dir, exist_ok=True)
-    log_path = os.path.join(artifacts_dir, "log.txt")
-    summary_path = os.path.join(artifacts_dir, "summary.md")
-    diff_path = os.path.join(artifacts_dir, "diff.patch")
+    paths = attempt_paths(artifacts_dir)
+    log_path = paths["log"]
+    summary_path = paths["summary"]
+    diff_path = paths["diff"]
     constraints = envelope.get("constraints") or {}
     code_step = constraints.get("code_step", True)
     worktree = None
@@ -85,27 +87,34 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
         elif envelope.get("repo"):
             workdir = _repo_workdir(envelope["repo"])
         prompt = build_prompt(envelope, worktree)
+        write_text(paths["prompt"], prompt)
         if envelope.get("resume"):
-            return _resume_gated_action(envelope, worktree, artifacts_dir)
+            result = _resume_gated_action(envelope, worktree, artifacts_dir)
+            _write_meta(paths["meta"], envelope, worktree, result)
+            return result
         if worker == "mock":
             output = _run_mock(envelope, worktree, prompt)
             exit_code = 0
         else:
             cli = _find_cli(worker)
             if not cli:
-                return _fail("cli-unavailable", f"{worker} CLI 未安装或不在 PATH", artifacts_dir)
+                result = _fail("cli-unavailable", f"{worker} CLI 未安装或不在 PATH", artifacts_dir)
+                _write_meta(paths["meta"], envelope, worktree, result)
+                return result
             invoked = _invoke_cli(worker, cli, envelope, workdir, prompt, cfg, artifacts_dir)
             if invoked["timed_out"]:
                 _write(log_path, invoked.get("output") or "CLI 运行超过 timeout_minutes")
-                return {
+                result = {
                     "status": "timeout",
                     "exit_code": None,
-                    "artifacts": {"diff": "", "summary": "", "log": log_path},
+                    "artifacts": {"diff": diff_path, "summary": summary_path, "log": log_path, "prompt": paths["prompt"]},
                     "output_commit": envelope.get("input_commit"),
                     "approval_request": None,
                     "acceptance_evidence": [],
                     "error": {"type": "timeout", "message": "CLI 运行超过 timeout_minutes"},
                 }
+                _write_meta(paths["meta"], envelope, worktree, result)
+                return result
             exit_code, output = invoked["returncode"], invoked["output"]
         _write(log_path, output)
         output_commit = envelope.get("input_commit")
@@ -113,24 +122,33 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
         if worktree:
             if has_uncommitted(worktree["wsl"]):
                 output_commit = commit_if_needed(
-                    worktree["wsl"], f"task-loom {envelope['id']} handoff"
+                    worktree["wsl"], f"tloom {envelope['id']} handoff"
                 )
             else:
                 output_commit = commit_if_needed(worktree["wsl"], "noop")
             assert_output_commit(worktree["wsl"], envelope.get("input_commit") or output_commit, output_commit)
             diff_text = collect_diff(worktree["wsl"], envelope.get("input_commit") or output_commit)
         elif code_step and envelope.get("repo"):
-            return _fail("worktree-conflict", "代码步骤没有准备工作树", artifacts_dir)
+            result = _fail("worktree-conflict", "代码步骤没有准备工作树", artifacts_dir)
+            _write_meta(paths["meta"], envelope, worktree, result)
+            return result
         _write(diff_path, diff_text)
         _write(summary_path, output[-4000:] if output else envelope.get("goal") or "")
         evidence = run_checks(envelope, (workdir or {}).get("wsl") if workdir else None)
         status = "success" if exit_code == 0 else "failed"
         if status == "success" and code_step and envelope.get("repo") and not output_commit:
-            return _fail("worktree-conflict", "缺少 output_commit，停止交接", artifacts_dir)
-        return {
+            result = _fail("worktree-conflict", "缺少 output_commit，停止交接", artifacts_dir)
+            _write_meta(paths["meta"], envelope, worktree, result)
+            return result
+        result = {
             "status": status,
             "exit_code": exit_code,
-            "artifacts": {"diff": diff_path, "summary": summary_path, "log": log_path},
+            "artifacts": {
+                "diff": diff_path,
+                "summary": summary_path,
+                "log": log_path,
+                "prompt": paths["prompt"],
+            },
             "output_commit": output_commit,
             "approval_request": None,
             "acceptance_evidence": evidence,
@@ -138,8 +156,12 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             if status == "success"
             else {"type": "agent-error", "message": output[-2000:] or f"exit {exit_code}"},
         }
+        _write_meta(paths["meta"], envelope, worktree, result)
+        return result
     except Exception as exc:  # adapter must always return a result object
-        return _fail(getattr(exc, "code", "agent-error"), str(exc), artifacts_dir)
+        result = _fail(getattr(exc, "code", "agent-error"), str(exc), artifacts_dir)
+        _write_meta(paths["meta"], envelope, worktree, result)
+        return result
 
 
 def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> str:
@@ -180,7 +202,7 @@ def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> s
 
 def _run_mock(envelope: dict[str, Any], worktree: dict[str, str] | None, prompt: str) -> str:
     if worktree:
-        marker = os.path.join(worktree["wsl"], f".task-loom-{envelope['id']}.txt")
+        marker = os.path.join(worktree["wsl"], f".tloom-{envelope['id']}.txt")
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write(prompt)
     return f"mock ok: {envelope.get('goal')}"
@@ -365,7 +387,7 @@ def _linux_executable(cli: str) -> str | None:
 
 def _windows_cli(cli: str) -> str:
     if cli.startswith("/mnt/"):
-        from task_loom.paths import wsl_to_win
+        from tloom.paths import wsl_to_win
 
         return wsl_to_win(cli)
     return cli
@@ -410,9 +432,10 @@ def _decode_cli_output(raw: bytes | str | None) -> str:
 
 
 def _artifact_dir(cfg: dict[str, Any], envelope: dict[str, Any]) -> str:
-    root = cfg.get("artifacts_dir") or os.path.expanduser("~/.task-loom/artifacts")
+    root = cfg.get("artifacts_dir") or os.path.expanduser("~/.tloom/artifacts")
     parent = envelope.get("parent") or "single"
-    return os.path.join(root, parent, envelope["id"])
+    attempt = int(envelope.get("attempt") or 1)
+    return os.path.join(root, parent, envelope["id"], f"attempt-{attempt}")
 
 
 def _write(path: str, text: str) -> None:
@@ -420,14 +443,44 @@ def _write(path: str, text: str) -> None:
         fh.write(text or "")
 
 
+def _write_meta(
+    path: str,
+    envelope: dict[str, Any],
+    worktree: dict[str, str] | None,
+    result: dict[str, Any],
+) -> None:
+    write_json(
+        path,
+        {
+            "task_id": envelope.get("id"),
+            "attempt": envelope.get("attempt"),
+            "worker": envelope.get("worker"),
+            "input_commit": envelope.get("input_commit"),
+            "output_commit": result.get("output_commit"),
+            "exit_code": result.get("exit_code"),
+            "status": result.get("status"),
+            "worktree": (worktree or {}).get("win") or (worktree or {}).get("wsl"),
+        },
+    )
+
+
 def _fail(error_type: str, message: str, artifacts_dir: str) -> dict[str, Any]:
     os.makedirs(artifacts_dir, exist_ok=True)
-    log_path = os.path.join(artifacts_dir, "log.txt")
-    _write(log_path, message)
+    paths = attempt_paths(artifacts_dir)
+    _write(paths["log"], message)
+    if not os.path.isfile(paths["summary"]):
+        _write(paths["summary"], "")
+    if not os.path.isfile(paths["diff"]):
+        _write(paths["diff"], "")
     return {
         "status": "failed",
         "exit_code": None,
-        "artifacts": {"diff": "", "summary": "", "log": log_path},
+        "artifacts": {
+            "diff": paths["diff"],
+            "summary": paths["summary"],
+            "log": paths["log"],
+            "prompt": paths["prompt"],
+        },
         "output_commit": None,
         "approval_request": None,
         "acceptance_evidence": [],

@@ -6,8 +6,8 @@ import os
 import subprocess
 from typing import Any
 
-from task_loom.errors import CoreError
-from task_loom.paths import as_win, as_wsl, repo_name
+from tloom.errors import CoreError
+from tloom.paths import as_win, as_wsl, repo_name
 
 
 def git(repo_wsl: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -127,9 +127,9 @@ def commit_if_needed(wsl_wt: str, message: str) -> str:
         git(
             wsl_wt,
             "-c",
-            "user.name=task-loom",
+            "user.name=tloom",
             "-c",
-            "user.email=task-loom@local",
+            "user.email=tloom@local",
             "commit",
             "-m",
             message,

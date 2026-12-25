@@ -24,13 +24,13 @@ func TestSameOrigin(t *testing.T) {
 
 func TestFindRepoRoot(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "task_loom"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "tloom"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(root, "client", "host"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "task_loom", "__main__.py"), []byte(""), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "tloom", "__main__.py"), []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "client", "index.html"), []byte(""), 0o644); err != nil {

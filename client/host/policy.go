@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var errRepoNotFound = errors.New("找不到 task-loom 仓库")
+var errRepoNotFound = errors.New("找不到 tloom 仓库")
 
 func sameOrigin(page, target string) bool {
 	base, err := url.Parse(page)
@@ -24,7 +24,7 @@ func sameOrigin(page, target string) bool {
 }
 
 func isRepoRoot(dir string) bool {
-	if _, err := os.Stat(filepath.Join(dir, "task_loom", "__main__.py")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "tloom", "__main__.py")); err != nil {
 		return false
 	}
 	if _, err := os.Stat(filepath.Join(dir, "client", "index.html")); err != nil {

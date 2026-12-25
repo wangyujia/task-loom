@@ -10,10 +10,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from task_loom.core import Core
-from task_loom.dispatch import dispatch, run_checks
-from task_loom.paths import as_wsl
-from task_loom.worktree import worktree_paths
+from tloom.core import Core
+from tloom.dispatch import dispatch, run_checks
+from tloom.paths import as_wsl
+from tloom.worktree import worktree_paths
 
 
 class Scheduler:
@@ -48,7 +48,7 @@ class Scheduler:
             self._lock_fh = None
 
     def start_background(self) -> threading.Thread:
-        thread = threading.Thread(target=self.loop, name="task-loom-scheduler", daemon=True)
+        thread = threading.Thread(target=self.loop, name="tloom-scheduler", daemon=True)
         thread.start()
         return thread
 

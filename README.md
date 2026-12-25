@@ -1,4 +1,4 @@
-# task-loom
+# tloom
 
 本机确定性编排核心。第一版按 `docs/` 的 v0.3 讨论稿实现，后续再修正。
 
@@ -8,10 +8,10 @@
 
 ```bash
 cd /mnt/c/code/task-loom
-python3 -m task_loom serve
+python3 -m tloom serve
 ```
 
-在 Windows 中双击 `C:\code\task-loom\build\client\windows\task-loom.exe` 打开客户端。也可以运行：
+在 Windows 中双击 `C:\code\task-loom\build\client\windows\tloom.exe` 打开客户端。也可以运行：
 
 ```powershell
 powershell -File C:\code\task-loom\client\launch.ps1
@@ -25,12 +25,12 @@ powershell -File C:\code\task-loom\client\launch.ps1
 cd C:\code\task-loom\client\host
 $env:CGO_ENABLED = "0"
 New-Item -ItemType Directory -Force -Path C:\code\task-loom\build\client\windows | Out-Null
-go build -ldflags "-H windowsgui" -o C:\code\task-loom\build\client\windows\task-loom.exe .
+go build -ldflags "-H windowsgui" -o C:\code\task-loom\build\client\windows\tloom.exe .
 ```
 
 客户端地址：`http://127.0.0.1:7420/`。核心默认只监听本机回环地址。
 
-库文件和进程锁在 WSL 的 `~/.task-loom/`，不放 `/mnt/c`。
+库文件和进程锁在 WSL 的 `~/.tloom/`，不放 `/mnt/c`。若仍有旧目录 `~/.task-loom/`，核心启动时会迁到 `~/.tloom/`。
 
 ## 第一版约定
 

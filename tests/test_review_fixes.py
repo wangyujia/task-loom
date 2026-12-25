@@ -5,9 +5,9 @@ import subprocess
 import time
 import unittest
 
-from task_loom.adapter_main import _resume_gated_action
-from task_loom.errors import CoreError
-from task_loom.worktree import git, prepare_worktree, worktree_paths
+from tloom.adapter_main import _resume_gated_action
+from tloom.errors import CoreError
+from tloom.worktree import git, prepare_worktree, worktree_paths
 from tests.helpers import drain, make_env, make_repo
 
 
@@ -208,9 +208,9 @@ class ReviewFixTest(unittest.TestCase):
                 "-C",
                 prepared["wsl"],
                 "-c",
-                "user.name=task-loom",
+                "user.name=tloom",
                 "-c",
-                "user.email=task-loom@local",
+                "user.email=tloom@local",
                 "commit",
                 "-m",
                 "extra",

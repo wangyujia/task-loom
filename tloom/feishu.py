@@ -7,8 +7,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from task_loom.core import Core
-from task_loom.intelligence import parse_decision, propose_envelope
+from tloom.core import Core
+from tloom.intelligence import parse_decision, propose_envelope
 
 
 class FeishuConnector:

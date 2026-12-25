@@ -5,10 +5,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from task_loom.adapter_main import _find_cli, build_prompt, run_worker
-from task_loom.errors import CoreError
-from task_loom.feishu import FeishuConnector
-from task_loom.scheduler import Scheduler
+from tloom.adapter_main import _find_cli, build_prompt, run_worker
+from tloom.errors import CoreError
+from tloom.feishu import FeishuConnector
+from tloom.scheduler import Scheduler
 from tests.helpers import drain, make_env, make_repo
 
 
@@ -161,7 +161,7 @@ class FollowupFixTest(unittest.TestCase):
                 "artifacts": {"n": calls["n"]},
             }
 
-        with patch("task_loom.scheduler.dispatch", side_effect=slow_dispatch):
+        with patch("tloom.scheduler.dispatch", side_effect=slow_dispatch):
             sched.tick()
             time.sleep(0.6)
             self.core.db.execute(

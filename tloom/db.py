@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   error_type TEXT,
   error_message TEXT,
   result_json TEXT,
+  forked_from_task_id TEXT,
+  forked_from_attempt INTEGER,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -111,9 +113,37 @@ CREATE TABLE IF NOT EXISTS notifications (
   created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS attempts (
+  task_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  started_at REAL NOT NULL,
+  ended_at REAL,
+  error_type TEXT,
+  error_message TEXT,
+  input_commit TEXT,
+  output_commit TEXT,
+  artifact_dir TEXT,
+  prompt_path TEXT,
+  artifacts_json TEXT,
+  PRIMARY KEY (task_id, attempt)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT,
+  run_id TEXT,
+  attempt INTEGER,
+  kind TEXT NOT NULL,
+  detail TEXT,
+  created_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, created_at);
 """
 
 
@@ -143,6 +173,38 @@ class Database:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(tasks)")}
         if "attempt" not in columns:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")
+        if "forked_from_task_id" not in columns:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN forked_from_task_id TEXT")
+        if "forked_from_attempt" not in columns:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN forked_from_attempt INTEGER")
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS attempts (
+              task_id TEXT NOT NULL,
+              attempt INTEGER NOT NULL,
+              status TEXT NOT NULL,
+              started_at REAL NOT NULL,
+              ended_at REAL,
+              error_type TEXT,
+              error_message TEXT,
+              input_commit TEXT,
+              output_commit TEXT,
+              artifact_dir TEXT,
+              prompt_path TEXT,
+              artifacts_json TEXT,
+              PRIMARY KEY (task_id, attempt)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              task_id TEXT,
+              run_id TEXT,
+              attempt INTEGER,
+              kind TEXT NOT NULL,
+              detail TEXT,
+              created_at REAL NOT NULL
+            );
+            """
+        )
 
     def close(self) -> None:
         with self._lock:

@@ -1,4 +1,4 @@
-# task-loom 设计文档
+# tloom 设计文档
 
 对应 `requirements.md`。目标：可实施的最小版本，先跑通"只改 worktree、不 push"的安全链路。架构按 v0.3：自建确定性编排核心；本机 WebView 客户端做模板、建任务、改未开始步骤和看状态；飞书与客户端都可通知和确认；智能调用由编排进程在状态机之外发起、可替换、不落库。
 
@@ -70,15 +70,15 @@
 
 ```
 Windows WebView 客户端 ↔ 本机接口 ↔ 编排核心（WSL）
-飞书 ↔ Task Loom 飞书连接器（直连）或 Hermes（可选转发）↔ 编排核心（WSL）
+飞书 ↔ tloom 飞书连接器（直连）或 Hermes（可选转发）↔ 编排核心（WSL）
 编排核心 → adapter → cmd.exe/PowerShell → Windows CLI → 指定 worktree
 ```
 
-同一飞书会话选用一条收发路径。直连时 Task Loom 自行接收消息和发送通知，不调用 Hermes；经 Hermes 时仅转发。入站保留平台消息 ID、会话、发送者及原文，校验来源和用户，按平台消息 ID 去重。确认事件携带 `approval_id`，与普通建任务消息分流。Hermes 作为 worker 的可用性单独判断。
+同一飞书会话选用一条收发路径。直连时 tloom 自行接收消息和发送通知，不调用 Hermes；经 Hermes 时仅转发。入站保留平台消息 ID、会话、发送者及原文，校验来源和用户，按平台消息 ID 去重。确认事件携带 `approval_id`，与普通建任务消息分流。Hermes 作为 worker 的可用性单独判断。
 
 客户端通过本机接口管理模板、保存草稿、启动运行、修改步骤、查询进度及提交决定。核心持久化状态变化和待发通知，客户端重连后重新读取运行和待确认项。通道发送失败可重投，不重复建任务或执行决定。
 
-**SQLite 库位置**：编排核心的库文件放 **WSL 本机文件系统**（如 `~/.task-loom/tasks.db`），不放 `/mnt/c`。`/mnt/c` 上的文件锁语义和延迟会把「一条 SQL 保证原子领取」重新变成未验证假设。只有 worktree 留在 `C:\code`。
+**SQLite 库位置**：编排核心的库文件放 **WSL 本机文件系统**（如 `~/.tloom/tasks.db`），不放 `/mnt/c`。`/mnt/c` 上的文件锁语义和延迟会把「一条 SQL 保证原子领取」重新变成未验证假设。只有 worktree 留在 `C:\code`。
 
 ### 三个代价与对策
 
@@ -225,7 +225,7 @@ dispatch(envelope) -> result
 每次尝试的文件目录：
 
 ```text
-~/.task-loom/artifacts/<run_id>/<task_id>/attempt-<n>/
+~/.tloom/artifacts/<run_id>/<task_id>/attempt-<n>/
   prompt.md
   log.txt
   summary.md

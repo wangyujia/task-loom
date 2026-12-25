@@ -1,4 +1,4 @@
-module taskloom/host
+module tloom/host
 
 go 1.22
 
