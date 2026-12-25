@@ -9,3 +9,5 @@ build/
 *.db-journal
 .task-loom-test/
 .task-loom-runtime/
+task-loom.exe
+client/host/task-loom-host.exe
