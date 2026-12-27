@@ -9,7 +9,7 @@ import subprocess
 import sys
 from typing import Any
 
-from tloom.dispatch import run_checks, run_with_timeout
+from tloom.dispatch import run_with_timeout
 from tloom.history import attempt_paths, write_json, write_text
 from tloom.paths import as_win, as_win_accessible, as_wsl, is_windows_path
 from tloom.worktree import (
@@ -134,7 +134,6 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             return result
         _write(diff_path, diff_text)
         _write(summary_path, output[-4000:] if output else envelope.get("goal") or "")
-        evidence = run_checks(envelope, (workdir or {}).get("wsl") if workdir else None)
         status = "success" if exit_code == 0 else "failed"
         if status == "success" and code_step and envelope.get("repo") and not output_commit:
             result = _fail("worktree-conflict", "缺少 output_commit，停止交接", artifacts_dir)
@@ -151,7 +150,7 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             },
             "output_commit": output_commit,
             "approval_request": None,
-            "acceptance_evidence": evidence,
+            "acceptance_evidence": [],
             "error": None
             if status == "success"
             else {"type": "agent-error", "message": output[-2000:] or f"exit {exit_code}"},

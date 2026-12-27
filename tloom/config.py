@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     "default_timeout_minutes": 20,
     "timeout_min": 1,
     "timeout_max": 180,
+    "check_timeout_seconds": 60,
     "approval_ttl_seconds": 86400,
     "allowed_workers": ["grok", "agy", "codebuddy", "hermes", "mock"],
     "adapter_mode": "auto",

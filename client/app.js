@@ -714,7 +714,16 @@ document.getElementById("new-template").onclick = () => {
   form.name.value = "";
   form.worktree_mode.value = "per_step";
   form.steps.value = JSON.stringify([
-    { key: "step-1", name: "步骤 1", goal: "", worker: "grok", confirm_after: true, code_step: true }
+    {
+      key: "step-1",
+      name: "步骤 1",
+      goal: "",
+      worker: "grok",
+      confirm_after: true,
+      code_step: true,
+      acceptance: ["目标已完成且产物可复查"],
+      checks: [],
+    },
   ], null, 2);
 };
 document.getElementById("cancel-template").onclick = () => {

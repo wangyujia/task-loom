@@ -43,7 +43,7 @@ go build -ldflags "-H windowsgui" -o C:\code\task-loom\build\client\windows\tloo
 - `messages` 表与 `events` 在状态变化同一事务写入，由 `/api/messages` 的 GET/POST 供客户端读写，客户端不直接写 SQLite。用户消息按当前步骤状态处理：未领取与运行中先记录并在随后派发时并入 prompt；等待确认与终态只记入对话；草稿阶段不允许发送。自由文本不自动当成同意或拒绝，放行仍走带 `approval_id` 的明确决定。轮询刷新不会覆盖正在输入的内容。
 - 待确认卡片内嵌在对话中，各次尝试的 prompt、日志、摘要、diff 与失败原因可展开查看；fork 是针对已完成且有可交接提交步骤的独立按钮。
 - 非代码步骤在目标仓库目录执行，prompt 包含仓库路径。
-- 验收判定（D1）：有 `checks` 时由核心在 `output_commit` 上执行判定，未通过记 `check-failed` 走重试；无脚本检查时走人工验收确认；LLM 评审只出意见、不决定状态。模板校验拦空验收待补。
+- 验收判定（D1）：有 `checks` 时由核心在 `output_commit` 的临时干净检出上执行判定，未通过、超时或无法检出记 `check-failed` 走重试，单条超时由 `check_timeout_seconds` 配置（默认 60 秒）；无脚本检查时走人工验收确认；模板、草稿与启动校验拦截 `acceptance` 与 `checks` 都为空的步骤；LLM 评审只出意见、不决定状态。
 - 确认恢复（D2）：阶段 2 承诺执行前、执行后与拆段；执行中确认默认关闭，仅对实测通过拦截与幂等续跑的 CLI 开启。CLI 免确认参数不替代审批；无法可靠拦截时禁止自动 push / 删文件 / 装依赖，不重放整步。
 - 工作树第一版保留不清理。这是 D4 拍板前的落地默认。
 - `grok` / `agy` / `codebuddy` 未安装或未登录时，对应任务失败并记录 `cli-unavailable` 或认证错误。测试使用 `mock` adapter。

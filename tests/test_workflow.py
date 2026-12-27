@@ -19,6 +19,7 @@ class WorkflowTest(unittest.TestCase):
             item["worker"] = "mock"
             item["confirm_after"] = False
             item["acceptance"] = []
+            item["checks"] = ["true"]
             steps.append(item)
         return self.core.create_draft(
             {
@@ -67,6 +68,7 @@ class WorkflowTest(unittest.TestCase):
                     "confirm_after": task["confirm_after"],
                     "code_step": task["constraints"].get("code_step", True),
                     "acceptance": [],
+                    "checks": ["true"],
                 }
             )
         edited = self.core.save_run(

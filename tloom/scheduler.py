@@ -111,21 +111,30 @@ class Scheduler:
         thread.start()
         try:
             result = dispatch(envelope, self.cfg, timeout_seconds=timeout + 5)
-            if (
-                result.get("status") == "success"
-                and envelope.get("checks")
-                and not result.get("acceptance_evidence")
-            ):
-                worktree = None
+            if result.get("status") == "success" and envelope.get("checks"):
                 constraints = envelope.get("constraints") or {}
-                if constraints.get("code_step", True) and envelope.get("repo"):
-                    try:
-                        worktree = worktree_paths(self.cfg, envelope)[1]
-                    except Exception:
-                        worktree = as_wsl(envelope["repo"])
-                elif envelope.get("repo"):
-                    worktree = as_wsl(envelope["repo"])
-                result["acceptance_evidence"] = run_checks(envelope, worktree)
+                repo = envelope.get("repo") or None
+                commit = result.get("output_commit")
+                if constraints.get("code_step", True) and repo and not commit:
+                    # 缺少交接提交时由核心按 worktree-conflict 拒绝，不在脏工作树上跑检查
+                    result["acceptance_evidence"] = []
+                else:
+                    worktree = None
+                    if not (repo and commit):
+                        if constraints.get("code_step", True) and repo:
+                            try:
+                                worktree = worktree_paths(self.cfg, envelope)[1]
+                            except Exception:
+                                worktree = as_wsl(repo)
+                        elif repo:
+                            worktree = as_wsl(repo)
+                    result["acceptance_evidence"] = run_checks(
+                        envelope,
+                        worktree,
+                        repo=repo,
+                        commit=commit,
+                        timeout=self.cfg.get("check_timeout_seconds", 60),
+                    )
             result["attempt"] = envelope.get("attempt")
             self.core.apply_result(task_id, result)
         finally:

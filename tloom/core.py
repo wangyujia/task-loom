@@ -12,6 +12,7 @@ from typing import Any
 
 from tloom.adapter_main import build_prompt
 from tloom.db import Database, dumps, loads, now, row_run, row_task, row_template
+from tloom.dispatch import has_check_command
 from tloom.errors import CoreError
 from tloom.history import (
     attempt_dir,
@@ -885,6 +886,13 @@ class Core:
             constraints["timeout_minutes"] = timeout
             code_step = bool(step.get("code_step", constraints.get("code_step", True)))
             constraints["code_step"] = code_step
+            acceptance = list(step.get("acceptance") or [])
+            checks = list(step.get("checks") or [])
+            if not any(str(item).strip() for item in acceptance) and not has_check_command(checks):
+                step_label = str(step.get("name") or key)
+                raise CoreError(
+                    f"步骤「{step_label}」缺少可判定验收项：acceptance 与 checks 不能同时为空"
+                )
             normalized.append(
                 {
                     "key": key,
@@ -895,8 +903,8 @@ class Core:
                     "confirm_before": bool(step.get("confirm_before")),
                     "confirm_after": bool(step.get("confirm_after")),
                     "code_step": code_step,
-                    "acceptance": list(step.get("acceptance") or []),
-                    "checks": list(step.get("checks") or []),
+                    "acceptance": acceptance,
+                    "checks": checks,
                     "constraints": constraints,
                     "retry_policy": step.get("retry_policy"),
                     "inputs": list(step.get("inputs") or []),

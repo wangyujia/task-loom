@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -153,43 +154,132 @@ def _public_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_checks(envelope: dict[str, Any], worktree_wsl: str | None) -> list[dict[str, Any]]:
-    evidence = []
-    cwd = worktree_wsl or as_wsl(envelope.get("repo") or ".")
-    for check in envelope.get("checks") or []:
-        command = check if isinstance(check, str) else check.get("command")
-        if not command:
-            evidence.append({"check": check, "ok": False, "output": "空检查"})
-            continue
-        try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=cwd if os.path.isdir(cwd) else None,
+def check_command(check: Any) -> str | None:
+    if isinstance(check, str):
+        command = check
+    elif isinstance(check, dict):
+        command = check.get("command")
+    else:
+        command = None
+    text = str(command or "").strip()
+    return text or None
+
+
+def has_check_command(checks: list[Any]) -> bool:
+    return any(check_command(item) for item in checks or [])
+
+
+def _check_timeout(timeout: float | None) -> float:
+    try:
+        value = float(timeout) if timeout is not None else 60.0
+    except (TypeError, ValueError):
+        value = 60.0
+    return value if value > 0 else 60.0
+
+
+def _checkout_commit(repo: str, commit: str) -> tuple[str, str]:
+    repo_wsl = as_wsl(repo)
+    base = "/tmp" if os.path.isdir("/tmp") else None
+    root = tempfile.mkdtemp(prefix="tloom-check-", dir=base)
+    checkout = os.path.join(root, "checkout")
+    proc = subprocess.run(
+        ["git", "-C", repo_wsl, "worktree", "add", "--detach", checkout, commit],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        shutil.rmtree(root, ignore_errors=True)
+        detail = (proc.stderr or proc.stdout or "git worktree add 失败").strip()
+        raise RuntimeError(detail[-1000:])
+    return root, checkout
+
+
+def _remove_checkout(repo: str, root: str) -> None:
+    checkout = os.path.join(root, "checkout")
+    repo_wsl = as_wsl(repo)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_wsl, "worktree", "remove", "--force", checkout],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            subprocess.run(
+                ["git", "-C", repo_wsl, "worktree", "prune"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=60,
             )
-            evidence.append(
-                {
-                    "check": command,
-                    "ok": proc.returncode == 0,
-                    "output": (proc.stdout + proc.stderr)[-2000:],
-                }
+    except OSError:
+        pass
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def run_checks(
+    envelope: dict[str, Any],
+    worktree_wsl: str | None = None,
+    *,
+    repo: str | None = None,
+    commit: str | None = None,
+    timeout: float | None = None,
+) -> list[dict[str, Any]]:
+    checks = envelope.get("checks") or []
+    if not checks:
+        return []
+    timeout_seconds = _check_timeout(timeout)
+    checkout_root = None
+    checkout_error = None
+    cwd = worktree_wsl or as_wsl(repo or envelope.get("repo") or ".")
+    if repo and commit:
+        try:
+            checkout_root, cwd = _checkout_commit(repo, commit)
+        except Exception as exc:
+            checkout_error = str(exc)
+    evidence = []
+    try:
+        for check in checks:
+            command = check_command(check)
+            if not command:
+                evidence.append({"check": check, "ok": False, "output": "空检查"})
+                continue
+            if checkout_error:
+                evidence.append(
+                    {
+                        "check": command,
+                        "ok": False,
+                        "output": f"无法检出 output_commit: {checkout_error}"[-2000:],
+                    }
+                )
+                continue
+            if not cwd or not os.path.isdir(cwd):
+                evidence.append(
+                    {"check": command, "ok": False, "output": f"检查目录不存在: {cwd or ''}"}
+                )
+                continue
+            proc = run_with_timeout(
+                ["bash", "-c", command],
+                timeout=timeout_seconds,
+                cwd=cwd,
             )
-        except subprocess.TimeoutExpired as exc:
-            output = ""
-            if exc.stdout:
-                output += exc.stdout if isinstance(exc.stdout, str) else exc.stdout.decode("utf-8", "replace")
-            if exc.stderr:
-                output += exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode("utf-8", "replace")
-            evidence.append(
-                {
-                    "check": command,
-                    "ok": False,
-                    "output": (output or "检查超时")[-2000:],
-                }
-            )
+            output = (proc.get("stdout") or "") + (proc.get("stderr") or "")
+            if proc["timed_out"]:
+                evidence.append(
+                    {"check": command, "ok": False, "output": (output + "检查超时")[-2000:]}
+                )
+            else:
+                evidence.append(
+                    {
+                        "check": command,
+                        "ok": proc["returncode"] == 0,
+                        "output": output[-2000:],
+                    }
+                )
+    finally:
+        if checkout_root and repo:
+            _remove_checkout(repo, checkout_root)
     return evidence

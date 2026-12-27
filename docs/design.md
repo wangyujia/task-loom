@@ -215,7 +215,7 @@ dispatch(envelope) -> result
 
 1. **准备 worktree**：根据 `worktree_mode` 和已解析的 `input_commit` 创建或复用工作树，核对仓库、分支和输入版本；重试或恢复不得盲目重复创建、覆盖未交接改动
 2. **读取 prompt**：使用核心已写入该尝试目录的 `prompt.md`。内容自包含，至少包含 `goal`、`acceptance`、AGENTS.md 关键约定、上次产物路径。不依赖跨会话上下文。adapter 可补上当前工作树路径，再交给 CLI
-3. **运行 CLI 并回写**：把 diff、产物文件、退出码作为 `result` 返回，**由编排核心写入任务表**；adapter 不持有数据库、不写 SQLite、不自行等待审批、不自行判定验收。执行超时由编排核心强制终止
+3. **运行 CLI 并回写**：把 diff、产物文件、退出码作为 `result` 返回，**由编排核心写入任务表**；adapter 不持有数据库、不写 SQLite、不自行等待审批、不自行判定验收、不自行执行 `checks`（`checks` 由核心在 `output_commit` 的干净检出上运行）。执行超时由编排核心强制终止
 
 每个 worker 一个脚本：`adapters/grok.sh`、`adapters/agy.sh`、`adapters/codebuddy.sh`、`adapters/hermes.sh`。调用方是编排核心的常驻调度进程，不是 Hermes skill。
 
@@ -310,7 +310,7 @@ fork 规则：
 
 核心校验决策者、请求绑定和有效期，仅允许把仍为 `pending` 的记录原子改为 `approved` 或 `rejected`，同事务记录来源、时间和后续状态。第一次有效决定生效，重复或冲突回复只返回已有结果，两端同步更新。过期或内容变化使旧请求失效，需要重新申请；拒绝则步骤 `cancelled`，按第 6 节级联。批准仅限该次确认项，不能替代其他确认；执行结果不明时先核对，不因通知重投或重启重复执行。执行中获批后重新领取为新尝试，派发指令须附 `approval_id`、已批准动作与内容版本及上次已完成进度，并要求幂等；CLI 聊天会话不进快照，不能靠会话恢复。
 
-验收判定（D1）：每个步骤至少有一条可判定验收项（脚本 `checks` 或人工验收项），模板校验拦截两者皆空的步骤。有 `checks` 时由编排核心在 `output_commit` 上执行，退出码全 0 才 `completed`，证据写入 `acceptance_evidence`；不采信 Agent 自报，也不以 CLI 退出码 0 放行。`checks` 未通过记 `check-failed`，走 `retry_policy`，与 `timeout` 分开。无 `checks` 时走执行后人工验收（`after` / `acceptance`），附 diff 与 summary。LLM 评审只输出评审意见供人参考，不能自行把步骤置为 `completed`；不把验收整段交给 LLM。
+验收判定（D1）：每个步骤至少有一条可判定验收项（脚本 `checks` 或人工验收项），模板、草稿与启动校验拦截两者皆空的步骤。有 `checks` 时由编排核心在 `output_commit` 的临时干净检出上执行，退出码全 0 才 `completed`，证据写入 `acceptance_evidence`；不采信 Agent 自报，也不以 CLI 退出码 0 放行。单条检查超时由配置 `check_timeout_seconds` 控制（默认 60 秒）。`checks` 未通过、超时或无法检出提交均记 `check-failed`，走 `retry_policy`，与 `timeout` 分开。无 `checks` 时走执行后人工验收（`after` / `acceptance`），附 diff 与 summary。LLM 评审只输出评审意见供人参考，不能自行把步骤置为 `completed`；不把验收整段交给 LLM。
 
 ## 8. 分阶段实施计划
 

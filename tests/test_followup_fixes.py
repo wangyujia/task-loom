@@ -60,6 +60,7 @@ class FollowupFixTest(unittest.TestCase):
                         "name": "a",
                         "goal": "a",
                         "worker": "mock",
+                        "acceptance": ["可复查"],
                         "constraints": {"timeout_minutes": 999},
                     }
                 ],
@@ -332,6 +333,7 @@ class FollowupFixTest(unittest.TestCase):
             item["worker"] = "mock"
             item["confirm_after"] = False
             item["acceptance"] = []
+            item["checks"] = ["true"]
             steps.append(item)
         draft = self.core.create_draft(
             {
