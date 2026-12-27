@@ -23,6 +23,7 @@ const state = {
   currentTask: null,
   messages: [],
   selectedAttempts: {},
+  actionBusy: false,
   detailDirty: false,
   composerDraft: "",
   composerFocused: false,
@@ -67,6 +68,81 @@ async function api(path, options) {
 
 function statusLabel(status) {
   return STATUS_KEYS[status] ? t(STATUS_KEYS[status]) : status;
+}
+
+const MESSAGE_KIND_KEYS = {
+  claim: "kind_claim",
+  dispatch: "kind_dispatch",
+  "awaiting-approval": "kind_awaiting",
+  "approval-approved": "kind_approved",
+  "approval-rejected": "kind_rejected",
+  retry: "kind_retry",
+  fail: "kind_fail",
+  timeout: "kind_timeout",
+  complete: "kind_complete",
+  cancel: "kind_cancel",
+  fork: "kind_fork",
+  reply: "kind_reply",
+  user: "kind_user",
+};
+const TIMING_KEYS = {
+  before: "timing_before",
+  during: "timing_during",
+  after: "timing_after",
+};
+const ACTION_KEYS = {
+  start: "action_start",
+  review: "action_review",
+  acceptance: "action_acceptance",
+  permission: "action_permission",
+  push: "action_push",
+};
+const ARTIFACT_KEYS = {
+  prompt: "artifact_prompt",
+  summary: "artifact_summary",
+  log: "artifact_log",
+  diff: "artifact_diff",
+};
+
+function enumLabel(value, keys) {
+  const key = keys[value];
+  return key ? t(key) : value;
+}
+
+function worktreeModeLabel(mode) {
+  if (mode === "per_step") {
+    return t("per_step");
+  }
+  if (mode === "per_run") {
+    return t("per_run");
+  }
+  return mode;
+}
+
+function messageKindLabel(kind) {
+  return enumLabel(kind, MESSAGE_KIND_KEYS);
+}
+
+async function withBusy(button, task) {
+  if (state.actionBusy || (button && button.dataset.busy === "1")) {
+    return;
+  }
+  state.actionBusy = true;
+  document.body.classList.add("action-busy");
+  if (button) {
+    button.dataset.busy = "1";
+    button.disabled = true;
+  }
+  try {
+    await task();
+  } finally {
+    state.actionBusy = false;
+    document.body.classList.remove("action-busy");
+    if (button) {
+      button.dataset.busy = "";
+      button.disabled = false;
+    }
+  }
 }
 
 function el(html) {
@@ -302,26 +378,26 @@ function renderDraftForm(run) {
     <div class="detail-head">
       <div class="row">
         <h3>${escapeHtml(run.name)}</h3>
-        <span class="status ${escapeAttr(run.status)}">${escapeHtml(statusLabel(run.status))}</span>
+        <span class="status ${escapeAttr(run.status)}" id="draft-status">${escapeHtml(statusLabel(run.status))}</span>
       </div>
-      <div class="muted">${escapeHtml(t("draft_meta", { revision: run.revision }))}</div>
+      <div class="muted" id="draft-meta">${escapeHtml(t("draft_meta", { revision: run.revision }))}</div>
     </div>
     <form id="edit-run" class="detail-form stack">
-      <label>${escapeHtml(t("label_name"))}<input name="name" value="${escapeAttr(run.name || "")}"></label>
-      <label>${escapeHtml(t("label_goal"))}<input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="${escapeAttr(t("goal_ph"))}"></label>
-      <label>${escapeHtml(t("label_repo"))}<input name="repo" value="${escapeAttr(run.repo || "")}"></label>
-      <label>${escapeHtml(t("label_base_ref"))}<input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
-      <label>${escapeHtml(t("label_worktree_mode"))}
+      <label><span data-i18n="label_name"></span><input name="name" value="${escapeAttr(run.name || "")}"></label>
+      <label><span data-i18n="label_goal"></span><input name="goal" value="${escapeAttr(run.goal || "")}" data-i18n-placeholder="goal_ph" placeholder="${escapeAttr(t("goal_ph"))}"></label>
+      <label><span data-i18n="label_repo"></span><input name="repo" value="${escapeAttr(run.repo || "")}"></label>
+      <label><span data-i18n="label_base_ref"></span><input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
+      <label><span data-i18n="label_worktree_mode"></span>
         <select name="worktree_mode">
-          <option value="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>${escapeHtml(t("per_step"))}</option>
-          <option value="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>${escapeHtml(t("per_run"))}</option>
+          <option value="per_step" data-i18n="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>${escapeHtml(t("per_step"))}</option>
+          <option value="per_run" data-i18n="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>${escapeHtml(t("per_run"))}</option>
         </select>
       </label>
-      <label>${escapeHtml(t("label_steps_json"))}<textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
+      <label><span data-i18n="label_steps_json"></span><textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
       <div class="row">
-        <button type="button" id="start-run" class="primary">${escapeHtml(t("start_run"))}</button>
-        <button type="submit">${escapeHtml(t("save_draft"))}</button>
-        <button type="button" id="discard-draft">${escapeHtml(t("discard_draft"))}</button>
+        <button type="button" id="start-run" class="primary" data-i18n="start_run">${escapeHtml(t("start_run"))}</button>
+        <button type="submit" data-i18n="save_draft">${escapeHtml(t("save_draft"))}</button>
+        <button type="button" id="discard-draft" data-i18n="discard_draft">${escapeHtml(t("discard_draft"))}</button>
       </div>
     </form>
   `;
@@ -357,17 +433,20 @@ function renderDraftForm(run) {
     state.detailDirty = false;
     return saved;
   };
-  form.onsubmit = async (event) => {
+  form.onsubmit = (event) => {
     event.preventDefault();
-    try {
-      clearError();
-      await saveDraft();
-      await refresh();
-    } catch (err) {
-      showError(err);
-    }
+    const button = event.submitter || form.querySelector('button[type="submit"]');
+    return withBusy(button, async () => {
+      try {
+        clearError();
+        await saveDraft();
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
+    });
   };
-  document.getElementById("start-run").onclick = async () => {
+  document.getElementById("start-run").onclick = (event) => withBusy(event.currentTarget, async () => {
     try {
       clearError();
       const saved = await saveDraft();
@@ -380,8 +459,8 @@ function renderDraftForm(run) {
     } catch (err) {
       showError(err);
     }
-  };
-  document.getElementById("discard-draft").onclick = async () => {
+  });
+  document.getElementById("discard-draft").onclick = (event) => withBusy(event.currentTarget, async () => {
     try {
       clearError();
       state.detailDirty = false;
@@ -389,7 +468,7 @@ function renderDraftForm(run) {
     } catch (err) {
       showError(err);
     }
-  };
+  });
 }
 
 function renderConversation(item, messages, kind) {
@@ -471,7 +550,7 @@ function renderConversation(item, messages, kind) {
         total: item.progress.total,
         name: current ? current.name : t("none"),
         agent,
-        mode: item.worktree_mode,
+        mode: worktreeModeLabel(item.worktree_mode),
       })
     : `${item.id} · ${agent} · ${item.repo || ""}`;
   detail.innerHTML = `
@@ -511,18 +590,21 @@ function renderConversation(item, messages, kind) {
     if (!text) {
       return;
     }
-    try {
-      clearError();
-      const payload = isRun ? { run_id: item.run_id, text } : { task_id: item.id, text };
-      await api("/api/messages", { method: "POST", body: JSON.stringify(payload) });
-      state.composerDraft = "";
-      state.composerCaret = null;
-      composer.value = "";
-      state.composerFocused = false;
-      await refresh();
-    } catch (err) {
-      showError(err);
-    }
+    const submitButton = event.submitter || event.target.querySelector('button[type="submit"]');
+    await withBusy(submitButton, async () => {
+      try {
+        clearError();
+        const payload = isRun ? { run_id: item.run_id, text } : { task_id: item.id, text };
+        await api("/api/messages", { method: "POST", body: JSON.stringify(payload) });
+        state.composerDraft = "";
+        state.composerCaret = null;
+        composer.value = "";
+        state.composerFocused = false;
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
+    });
   };
   bindStepActions(detail);
   restoreAttemptViews(detail);
@@ -552,7 +634,7 @@ function composerHint(status) {
 function renderMessage(msg) {
   const roleKey = { system: "role_system", assistant: "role_assistant", user: "role_user" }[msg.role];
   const label = roleKey ? t(roleKey) : msg.role;
-  return `<div class="msg ${escapeAttr(msg.role)}"><div class="msg-meta">${escapeHtml(label)} · ${escapeHtml(msg.kind)}</div>${escapeHtml(msg.content)}</div>`;
+  return `<div class="msg ${escapeAttr(msg.role)}"><div class="msg-meta">${escapeHtml(label)} · ${escapeHtml(messageKindLabel(msg.kind))}</div>${escapeHtml(msg.content)}</div>`;
 }
 
 function renderApprovalCard(approval) {
@@ -564,7 +646,7 @@ function renderApprovalCard(approval) {
       <strong>${escapeHtml(t("awaiting_confirm"))}</strong>
       <div>${escapeHtml(approval.summary)}</div>
       ${note}
-      <div class="muted">${escapeHtml(approval.approval_id)} · ${escapeHtml(approval.timing)} · ${escapeHtml(approval.action)}</div>
+      <div class="muted">${escapeHtml(approval.approval_id)} · ${escapeHtml(enumLabel(approval.timing, TIMING_KEYS))} · ${escapeHtml(enumLabel(approval.action, ACTION_KEYS))}</div>
       <div class="actions">
         <button type="button" class="primary" data-approve="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">${escapeHtml(t("approve"))}</button>
         <button type="button" class="danger" data-reject="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">${escapeHtml(t("reject"))}</button>
@@ -620,14 +702,14 @@ function stepAttempts(step, isRun, siblingTasks) {
 
 function bindStepActions(root) {
   root.querySelectorAll("[data-approve], [data-reject]").forEach((btn) => {
-    btn.onclick = () => decide(
+    btn.onclick = () => withBusy(btn, () => decide(
       btn.dataset.approve || btn.dataset.reject,
       btn.dataset.approve ? "approved" : "rejected",
       btn.dataset.ver
-    );
+    ));
   });
   root.querySelectorAll(".attempt-pick").forEach((button) => {
-    button.onclick = async () => {
+    button.onclick = () => withBusy(button, async () => {
       try {
         clearError();
         const taskId = button.dataset.task;
@@ -641,10 +723,10 @@ function bindStepActions(root) {
       } catch (err) {
         showError(err);
       }
-    };
+    });
   });
   root.querySelectorAll(".fork-task").forEach((button) => {
-    button.onclick = async () => {
+    button.onclick = () => withBusy(button, async () => {
       try {
         clearError();
         const taskId = button.dataset.task;
@@ -659,10 +741,10 @@ function bindStepActions(root) {
       } catch (err) {
         showError(err);
       }
-    };
+    });
   });
   root.querySelectorAll("[data-cancel-run]").forEach((button) => {
-    button.onclick = async () => {
+    button.onclick = () => withBusy(button, async () => {
       if (!window.confirm(t("confirm_cancel_run"))) {
         return;
       }
@@ -676,10 +758,10 @@ function bindStepActions(root) {
       } catch (err) {
         showError(err);
       }
-    };
+    });
   });
   root.querySelectorAll("[data-cancel-task]").forEach((button) => {
-    button.onclick = async () => {
+    button.onclick = () => withBusy(button, async () => {
       if (!window.confirm(t("confirm_cancel_task"))) {
         return;
       }
@@ -693,10 +775,10 @@ function bindStepActions(root) {
       } catch (err) {
         showError(err);
       }
-    };
+    });
   });
   root.querySelectorAll("[data-retry-task]").forEach((button) => {
-    button.onclick = async () => {
+    button.onclick = () => withBusy(button, async () => {
       try {
         clearError();
         await api(`/api/tasks/${button.dataset.retryTask}/retry`, {
@@ -707,7 +789,7 @@ function bindStepActions(root) {
       } catch (err) {
         showError(err);
       }
-    };
+    });
   });
 }
 
@@ -730,8 +812,8 @@ async function showAttempt(taskId, attempt, host) {
     output: detail.output_commit || t("none"),
     status: statusLabel(detail.status),
   }))}</div>`;
-  const blocks = ["prompt", "summary", "log", "diff"].map((key) =>
-    texts[key] ? `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>` : ""
+  const blocks = Object.entries(ARTIFACT_KEYS).map(([key, labelKey]) =>
+    texts[key] ? `<div class="muted">${escapeHtml(t(labelKey))}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>` : ""
   ).join("");
   box.innerHTML = `${error}${commits}${blocks}`;
 }
@@ -801,7 +883,7 @@ function renderTemplates() {
         <strong>${escapeHtml(tpl.name)}</strong>
         <div class="muted">${escapeHtml(t("template_meta", {
           version: tpl.version,
-          mode: tpl.worktree_mode,
+          mode: worktreeModeLabel(tpl.worktree_mode),
           steps: tpl.steps.length,
         }))}</div>
         <div class="actions"><button type="button" data-edit="${escapeAttr(tpl.template_id)}">${escapeHtml(t("edit"))}</button></div>
@@ -858,6 +940,14 @@ function applyPreferences() {
   document.getElementById("theme-select").value = theme;
   document.getElementById("lang-select").value = lang();
   applyStaticText();
+  const draftMeta = document.getElementById("draft-meta");
+  if (draftMeta && state.currentRun && state.currentRun.status === "draft") {
+    draftMeta.textContent = t("draft_meta", { revision: state.currentRun.revision });
+    const draftStatus = document.getElementById("draft-status");
+    if (draftStatus) {
+      draftStatus.textContent = statusLabel(state.currentRun.status);
+    }
+  }
 }
 
 document.getElementById("refresh").onclick = () => refresh();
@@ -898,69 +988,92 @@ document.getElementById("new-template").onclick = () => {
 document.getElementById("cancel-template").onclick = () => {
   document.getElementById("template-form").classList.add("hidden");
 };
-document.getElementById("template-form").onsubmit = async (event) => {
+document.getElementById("template-form").onsubmit = (event) => {
   event.preventDefault();
   const form = event.target;
-  try {
-    clearError();
-    const payload = {
-      name: form.name.value,
-      worktree_mode: form.worktree_mode.value,
-      steps: JSON.parse(form.steps.value),
-    };
-    if (form.dataset.templateId) {
-      await api(`/api/templates/${form.dataset.templateId}`, {
-        method: "PUT",
-        body: JSON.stringify(payload),
-      });
-    } else {
-      await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+  const button = event.submitter || form.querySelector('button[type="submit"]');
+  return withBusy(button, async () => {
+    try {
+      clearError();
+      const payload = {
+        name: form.name.value,
+        worktree_mode: form.worktree_mode.value,
+        steps: JSON.parse(form.steps.value),
+      };
+      if (form.dataset.templateId) {
+        await api(`/api/templates/${form.dataset.templateId}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await api("/api/templates", { method: "POST", body: JSON.stringify(payload) });
+      }
+      form.classList.add("hidden");
+      await refresh();
+    } catch (err) {
+      showError(err);
     }
-    form.classList.add("hidden");
-    await refresh();
-  } catch (err) {
-    showError(err);
-  }
+  });
 };
-document.getElementById("draft-form").onsubmit = async (event) => {
+document.getElementById("draft-form").onsubmit = (event) => {
   event.preventDefault();
   const form = event.target;
-  try {
-    clearError();
-    const run = await api("/api/runs", {
-      method: "POST",
-      body: JSON.stringify({
-        template_id: form.template_id.value,
-        goal: form.goal.value,
-        repo: form.repo.value,
-        base_ref: form.base_ref.value || "HEAD",
-        worktree_mode: form.worktree_mode.value || undefined,
-      }),
-    });
-    document.getElementById("settings").classList.add("hidden");
-    await refresh();
-    select("run", run.run_id);
-  } catch (err) {
-    showError(err);
-  }
+  const button = event.submitter || form.querySelector('button[type="submit"]');
+  return withBusy(button, async () => {
+    try {
+      clearError();
+      const run = await api("/api/runs", {
+        method: "POST",
+        body: JSON.stringify({
+          template_id: form.template_id.value,
+          goal: form.goal.value,
+          repo: form.repo.value,
+          base_ref: form.base_ref.value || "HEAD",
+          worktree_mode: form.worktree_mode.value || undefined,
+        }),
+      });
+      document.getElementById("settings").classList.add("hidden");
+      await refresh();
+      select("run", run.run_id);
+    } catch (err) {
+      showError(err);
+    }
+  });
 };
-document.getElementById("single-form").onsubmit = async (event) => {
+document.getElementById("single-form").onsubmit = (event) => {
   event.preventDefault();
   const form = event.target;
-  try {
-    clearError();
-    const task = await api("/api/tasks", {
-      method: "POST",
-      body: JSON.stringify({ text: form.text.value }),
-    });
-    form.text.value = "";
-    document.getElementById("settings").classList.add("hidden");
-    await refresh();
-    select("task", task.id);
-  } catch (err) {
-    showError(err);
-  }
+  const button = event.submitter || form.querySelector('button[type="submit"]');
+  return withBusy(button, async () => {
+    try {
+      clearError();
+      const task = await api("/api/tasks", {
+        method: "POST",
+        body: JSON.stringify({ text: form.text.value }),
+      });
+      form.text.value = "";
+      document.getElementById("settings").classList.add("hidden");
+      await refresh();
+      select("task", task.id);
+    } catch (err) {
+      showError(err);
+    }
+  });
 };
+
+if (window.matchMedia) {
+  const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
+  const onSchemeChange = () => {
+    if ((localStorage.getItem("tloom-theme") || "dark") === "system") {
+      applyPreferences();
+    }
+  };
+  if (lightScheme.addEventListener) {
+    lightScheme.addEventListener("change", onSchemeChange);
+  } else if (lightScheme.addListener) {
+    lightScheme.addListener(onSchemeChange);
+  }
+}
 
 applyPreferences();
 refresh();

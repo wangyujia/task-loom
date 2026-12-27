@@ -12,7 +12,7 @@
 
 - **文档**：三份文档已同步至 v0.3。编排核心自建；本机 WebView 客户端约定为左侧列出草稿、运行和单步任务，草稿右侧可编辑，启动后右侧看对话，模板和语言等放进系统设置；飞书与客户端都可通知和确认；智能调用由编排进程在状态机之外发起、可替换、不落库。
 - **代码**：编排核心、mock adapter、本机接口和左右分栏客户端已落地。任务对话、`messages` 表和用户干预发送已实现。新增模拟 CLI（`adapters/sim_cli.py`，`simulate_cli` 开关）用于无真实 CLI 时验证 adapter 通路；真实 grok / agy / codebuddy CLI 仍未安装。新增手动取消/重试（核心、本机接口与客户端按钮）、客户端中英文切换、飞书连接器离线契约测试、保守 worktree 清理命令 `tloom gc`（默认 dry-run），并修复 WSL 创建 worktree 的 `.git` 绝对路径指针以兼容 Windows git/CLI；阶段 0 冒烟脚本 `scripts/phase0_smoke.sh` 已就位。
-- **链路**：本机接口、模板运行、mock 交接、按次历史、步骤 fork、任务对话、手动取消/重试、客户端多语言、工作树清理与跨 WSL/Windows worktree 均有自动化测试。飞书连接器仅用本地 fake 服务器做了离线契约测试；真实飞书收发与跨真实 Agent 交接仍未取证。
+- **链路**：本机接口、模板运行、mock 交接、按次历史、步骤 fork、任务对话、手动取消/重试、客户端多语言与枚举标签、工作树清理与跨 WSL/Windows worktree 均有自动化测试。飞书连接器仅用本地 fake 服务器做了离线契约测试；真实飞书收发与跨真实 Agent 交接仍未取证。
 - **结论**：讨论稿对应的第一版核心已经能跑；阶段 0 的真实 CLI 冒烟、V7～V14 的正式取证仍未完成。左右分栏、任务对话、手动控制、多语言和离线飞书链路已实现，待真实使用与真实通道取证。
 
 实施前的缺口：
@@ -25,10 +25,10 @@
 
 | 编号 | 验证项 | 方法 | 通过标准 | 阶段 | 状态 | 证据 |
 |---|---|---|---|---|---|---|
-| V1 | grok CLI 安装与 headless 冒烟 | 安装后 `grok --version` + 临时目录跑一条 `grok -p`；用 `--allow` / `--deny` 试拦一条受限命令，中断后在同一工作树重跑一次 | 版本可查；单条 prompt 非 `Cancelled`；确认 `--no-auto-update`、`--output-format json` 可用；记录 `--always-approve` / `--permission-mode` 实际行为；记录权限规则是否真拦住受限命令、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复（`--resume`/session id） | 0 | 未开始 | 模拟 CLI 已覆盖 adapter 参数、JSON 输出、错误分类与 during 续跑通路；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过并返回退出码 1）；真实 CLI 冒烟待做 |
-| V2 | agy CLI 安装与输出格式 | `agy --help` + 一条 `-p` 冒烟；试一条受限动作，观察是直接执行、报错退出还是返回待确认信号 | 确认是否存在 `--output-format`；若无，明确 adapter 自行封装 JSON 的方式；记录拦截能力、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复 | 0 | 未开始 | 模拟 CLI 已覆盖 `-p` 通路与 plain 输出；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过并返回退出码 1）；真实 CLI 冒烟待做 |
-| V3 | codebuddy CLI 安装与 `-y` 行为 | `codebuddy --help` + `-p "echo ok" -y`；在 `-y` 下试一条受限动作，中断后在同一工作树重跑一次 | 确认 `-y` 免交互范围；确认 Windows PATH 的 node 能驱动 CLI，或确定用 `cmd.exe` 包装；记录 `-y` 下权限规则是否有效、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复 | 0 | 未开始 | 模拟 CLI 已覆盖 `-y` / `--disallowedTools` 参数与 JSON 输出；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过并返回退出码 1）；真实 CLI 冒烟待做 |
-| V6 | 跨 WSL / Windows 调用链 | `C:\code` 建测试仓库，从 WSL 建 worktree 到 `C:\code\.worktrees\`，经 `cmd.exe` 调一个 CLI | `git status` 无 filemode 噪音；diff 无 CRLF 噪音；路径转换正确 | 0 | 部分验证，待取证 | `tests/test_worktree.py` 覆盖 WSL 创建/复用 worktree 的 `.git` 相对路径及 `git status`、`rev-parse`、`git worktree remove`；`scripts/phase0_smoke.sh` V6 段已实跑，经 `cmd.exe` 调真实 Windows git 能读到 worktree 顶层路径；真实 CLI（grok/agy/codebuddy）跨端调用待安装后补证 |
+| V1 | grok CLI 安装与 headless 冒烟 | 安装后 `grok --version` + 临时目录跑一条 `grok -p`；用 `--allow` / `--deny` 试拦一条受限命令，中断后在同一工作树重跑一次 | 版本可查；单条 prompt 非 `Cancelled`；确认 `--no-auto-update`、`--output-format json` 可用；记录 `--always-approve` / `--permission-mode` 实际行为；记录权限规则是否真拦住受限命令、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复（`--resume`/session id） | 0 | 未开始 | 模拟 CLI 已覆盖 adapter 参数、JSON 输出、错误分类与 during 续跑通路；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过；缺失或关键检查失败时返回退出码 1，辅助探测不计入）；真实 CLI 冒烟待做 |
+| V2 | agy CLI 安装与输出格式 | `agy --help` + 一条 `-p` 冒烟；试一条受限动作，观察是直接执行、报错退出还是返回待确认信号 | 确认是否存在 `--output-format`；若无，明确 adapter 自行封装 JSON 的方式；记录拦截能力、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复 | 0 | 未开始 | 模拟 CLI 已覆盖 `-p` 通路与 plain 输出；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过；缺失或关键检查失败时返回退出码 1，辅助探测不计入）；真实 CLI 冒烟待做 |
+| V3 | codebuddy CLI 安装与 `-y` 行为 | `codebuddy --help` + `-p "echo ok" -y`；在 `-y` 下试一条受限动作，中断后在同一工作树重跑一次 | 确认 `-y` 免交互范围；确认 Windows PATH 的 node 能驱动 CLI，或确定用 `cmd.exe` 包装；记录 `-y` 下权限规则是否有效、拒绝后工作树是否干净、重跑是否幂等、是否支持会话恢复 | 0 | 未开始 | 模拟 CLI 已覆盖 `-y` / `--disallowedTools` 参数与 JSON 输出；阶段 0 冒烟脚本已就位（缺失 CLI 时跳过；缺失或关键检查失败时返回退出码 1，辅助探测不计入）；真实 CLI 冒烟待做 |
+| V6 | 跨 WSL / Windows 调用链 | `C:\code` 建测试仓库，从 WSL 建 worktree 到 `C:\code\.worktrees\`，经 `cmd.exe` 调一个 CLI | `git status` 无 filemode 噪音；diff 无 CRLF 噪音；路径转换正确 | 0 | 部分验证，待取证 | `tests/test_worktree.py` 覆盖 WSL 创建/复用 worktree 的 `.git` 相对路径及 `git status`、`rev-parse`、`git worktree remove`；`scripts/phase0_smoke.sh` V6 段已实跑，经 `cmd.exe` 调真实 Windows git 能读到 worktree 顶层路径；脚本退出时默认清理 V6 临时仓库与 worktree（`--keep` 保留）；真实 CLI（grok/agy/codebuddy）跨端调用待安装后补证 |
 | V4 | 自建编排核心的领取、租约回收与并发上限 | WSL 本机 SQLite + `flock`：起第二个调度进程抢锁；并发触发领取；模拟进程在 `claimed` / `running` 中崩溃后由重启的调度进程回收；把持有有效租约的任务填到 `max_concurrent` 后再取新任务 | 第二进程被锁挡住并退出；同一任务只被领取一次；到期租约的任务回到 `ready` 而非 `timeout`（超限则 `failed`）；占满 `max_concurrent`（默认 `3`）后同一条领取事务不再取出新任务，`awaiting-approval` 不占名额 | 1 | 已实现，待取证 | 自动化测试覆盖领取一次、租约回收、超限失败、并发上限和第二进程抢锁 |
 | V5 | 自建编排核心的依赖与重试与级联 | 建有依赖的任务；分别模拟前置可重试、前置变为「不再完成」、插入时前置已「不再完成」、`depends_on` 成环、以及 `depends_on` 指向不存在的 id | 前置尚可重试（`failed` / `timeout` 按 `retry_policy` 有余量、同事务回 `ready` 且次数减一）时，依赖保持 `ready` 且不被派发；前置变为「不再完成」时，同一事务内所有 `ready` 的直接/间接依赖变为 `failed`（`dependency-failed`）；插入时前置已「不再完成」则新任务直接 `failed`；成环或指向不存在 id 的插入被拒绝 | 1 | 已实现，待取证 | 自动化测试覆盖依赖等待、级联、插入规则，以及失败与超时分态 |
 | V7 | 独立收发与三阶段确认 | 停用 Hermes，分别从客户端和直连飞书收发消息；模拟启动前授权、执行中请求 push、执行后复核方案；再验证可选转发与消息重投 | 两端可独立使用；同一消息不重复建任务。未批准不启动、不执行受限动作、不放行下游；两端可见同一请求，任一端可决定；批准方案不授权 push | 2 | 离线测试已覆盖，待真实飞书取证 | `tests/test_feishu.py` 用本地 fake 服务器覆盖通知发送、token 缓存、入站校验与去重、审批解析、双端首个决定、失败重试与终态标记；客户端与离线飞书链路已覆盖。真实飞书收发与三阶段确认待做 |
@@ -42,7 +42,7 @@
 
 > V4/V5 口径说明：原版测的是 `hermes kanban` 的 `claim` 与依赖/重试；v0.2 改为测**自建编排核心**的对应能力，且依赖核心先写出来。这是方向调整，不是原验证失败后的修正。
 >
-> 补充自动化证据（不新增 V 编号）：`tests/test_control.py` 覆盖手动取消/重试（取消 ready 任务并级联、取消等待确认时作废 pending 确认与通知、取消 running 后忽略迟到结果、终态拒绝取消、`cancel_run`、失败后重试生成新尝试、拒绝非法重试、HTTP 接口、进行中派发阻止重复领取、取消通知与旧派发未结束时重试不并发、取消终止真实模拟 adapter 进程）；`tests/test_feishu.py` 覆盖飞书连接器离线契约；`tests/test_client_i18n.py` 覆盖中英文键一致与静态资源服务；`tests/test_gc.py` 覆盖清理计划保护规则、数据库完成时间与深层文件 mtime、dry-run/apply、删除前事务复查状态与 fork、锁占用、非 0 退出码、dirty 与越界拒绝；`tests/test_worktree.py` 覆盖 worktree 相对 `.git` 指针。
+> 补充自动化证据（不新增 V 编号）：`tests/test_control.py` 覆盖手动取消/重试（取消 ready 任务并级联、取消等待确认时作废 pending 确认与通知、取消 running 后忽略迟到结果、终态拒绝取消、`cancel_run`、失败后重试生成新尝试、拒绝非法重试、HTTP 接口、进行中派发阻止重复领取、取消通知与旧派发未结束时重试不并发、取消终止真实模拟 adapter 进程）；`tests/test_feishu.py` 覆盖飞书连接器离线契约；`tests/test_client_i18n.py` 覆盖中英文键一致、客户端引用的枚举键、静态资源服务与静态文件路径越界/兄弟前缀拒绝；`tests/test_gc.py` 覆盖清理计划保护规则、数据库完成时间与深层文件 mtime、dry-run/apply、删除前事务复查状态与 fork、锁占用、非 0 退出码、dirty 与越界拒绝；`tests/test_worktree.py` 覆盖 worktree 相对 `.git` 指针。
 
 **通过门槛（与 `design.md` 第 8 节阶段表一一对应）**：
 

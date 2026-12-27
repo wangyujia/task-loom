@@ -48,12 +48,12 @@ go build -ldflags "-H windowsgui" -o C:\code\task-loom\build\client\windows\tloo
 - 执行中确认：仅当 worker 在 `during_enabled_workers`（默认空）白名单内且 `approval_request` 通过约束校验时才进入等待；`push` 约束为 `forbidden` 时直接拒绝申请。获批后重新领取为新尝试，派发指令附 `approval_id`、内容版本、已批准动作、上次进度与幂等要求；`push` 续跑始终拒绝。
 - 模拟 CLI：配置 `simulate_cli: true`（或环境变量 `TLOOM_SIMULATE_CLI=1`）时，`grok` / `agy` / `codebuddy` / `hermes` 调用改走 `adapters/sim_cli.py`，用于没有真实 CLI 时验证 adapter 通路与客户端流程。任务目标里的 `sim:edit`、`sim:noop`、`sim:check-flags`、`sim:fail`、`sim:auth`、`sim:denied`、`sim:during:<动作>`、`sim:sleep:<秒>` 触发对应场景。模拟结果只证明 adapter 通路，不作为 V1/V2/V3 真实冒烟证据。
 - 手动取消与重试：`POST /api/runs/{id}/cancel` 取消运行中尚未结束的步骤；`POST /api/tasks/{id}/cancel` 取消 `ready` / `claimed` / `running` / `awaiting-approval` 的任务，取消时释放租约、作废待处理确认与相关通知并级联依赖；`POST /api/tasks/{id}/retry` 仅允许 `failed` / `timeout` / `cancelled` 且前置已完成的任务回到 `ready`；依赖级联的 `dependency-failed` 不自动重试，前置全部完成后可手动重试。客户端在运行和步骤上提供对应按钮（仅在前置已完成时显示重试），取消前确认。
-- 客户端支持简体中文 / English 切换，静态文本与动态状态文案都走 `client/i18n.js`，选择只存客户端本地，不写任务库。
+- 客户端支持简体中文 / English 切换，静态文本、动态状态、消息类型、确认时机/动作、工作树模式与尝试产物标题都走 `client/i18n.js`，选择只存客户端本地，不写任务库；核心写入的对话正文与接口错误消息仍为中文。切换语言不会覆盖正在编辑的草稿内容。「跟随系统」主题会响应系统配色变化；确认、取消、重试、fork、消息发送、运行/模板/单步提交等写入操作在请求期间会禁用操作按钮，避免重复提交。
 - 飞书连接器支持离线契约测试（`tests/test_feishu.py`）：本地 fake 服务器覆盖 token 缓存、通知发送、审批解析、双端首个决定、重试与入站去重；真实飞书收发仍待取证。
 - 工作树双端可读：在 WSL 中创建或复用 worktree 时，会把 worktree 侧 `.git` 里的 `gitdir:` 改为相对路径，避免 Windows git / CLI 无法解析 `/mnt/c/...` 绝对路径。
 - 工作树默认仍保留不清理（D4 拍板前的落地默认）。提供保守清理命令 `python3 -m tloom gc`（可加 `--days N`，默认 7 天）：默认 dry-run 只输出计划；工作树年龄按任务/运行完成时间与工作树内全部文件最新 mtime 的较晚者计算，保护活跃、fork 源、孤立和近期工作树。加 `--apply` 才会删除：先独占调度锁，重新生成计划，并在删除每项前复查任务仍为终态、未被 fork 引用且仍超期；dirty 工作树与越出 `worktrees_root` 的路径会被拒绝，任一项失败时返回非 0 退出码。
 - `grok` / `agy` / `codebuddy` 未安装或未登录时，对应任务失败并记录 `cli-unavailable` 或认证错误。测试使用 `mock` adapter。
-- 阶段 0 冒烟：在 WSL 中运行 `bash scripts/phase0_smoke.sh`，自动检查 V1/V2/V3 CLI 并执行 V6 跨 WSL/Windows worktree 检查；日志写入 `phase0-evidence/`（已忽略，不入库）。缺少 CLI 时跳过对应项并返回退出码 1。
+- 阶段 0 冒烟：在 WSL 中运行 `bash scripts/phase0_smoke.sh`，自动检查 V1/V2/V3 CLI 并执行 V6 跨 WSL/Windows worktree 检查；日志写入 `phase0-evidence/`（已忽略，不入库）。缺少 CLI 或关键检查命令失败时返回退出码 1，并在摘要中分别统计跳过数与失败数；`node --version` 与 V6 的 CLI `--version` 属辅助探测，仅记录不计入失败。V6 在 `C:\code` 与 `C:\code\.worktrees` 下创建的临时仓库和 worktree 默认在脚本退出时自动删除；加 `--keep` 可保留供人工检查。
 
 ## 测试
 

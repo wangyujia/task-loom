@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import threading
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from tloom.api import make_handler
+from tloom.api import _safe_join, make_handler
 from tloom.feishu import FeishuConnector
 from tests.helpers import make_env
 
@@ -48,10 +49,32 @@ class ClientI18nTest(unittest.TestCase):
         referenced |= set(re.findall(r':\s*"(status_[a-z_]+)"', app))
         referenced |= set(re.findall(r'data-i18n="([a-z0-9_]+)"', html))
         referenced |= set(re.findall(r'data-i18n-placeholder="([a-z0-9_]+)"', html))
+        referenced |= set(re.findall(r'data-i18n="([a-z0-9_]+)"', app))
+        referenced |= set(re.findall(r'data-i18n-placeholder="([a-z0-9_]+)"', app))
+        referenced |= set(re.findall(r'"((?:kind|timing|action|artifact)_[a-z0-9_]+)"', app))
         referenced |= {"health_connecting", "health_ok", "health_down"}
         missing = sorted(key for key in referenced if key not in zh)
         self.assertEqual(missing, [])
         self.assertIn("/i18n.js", html)
+
+    def test_safe_join_rejects_traversal_and_sibling_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "client")
+            sibling = os.path.join(tmp, "client-secret")
+            os.makedirs(root)
+            os.makedirs(sibling)
+            os.makedirs(os.path.join(root, "sub"))
+            for path in (os.path.join(root, "app.js"), os.path.join(root, "sub", "a.js")):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            secret = os.path.join(sibling, "secret.txt")
+            with open(secret, "w", encoding="utf-8") as fh:
+                fh.write("secret")
+            self.assertEqual(_safe_join(root, "app.js"), os.path.realpath(os.path.join(root, "app.js")))
+            self.assertIsNone(_safe_join(root, "../README.md"))
+            self.assertIsNone(_safe_join(root, "../client-secret/secret.txt"))
+            self.assertIsNone(_safe_join(root, "../client2/x"))
+            self.assertIsNone(_safe_join(root, "sub/../../client-secret/secret.txt"))
 
     def test_client_assets_are_served(self) -> None:
         core, cfg, _ = make_env()

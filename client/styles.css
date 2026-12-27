@@ -89,6 +89,8 @@ button, input, select, textarea {
 }
 button { cursor: pointer; background: var(--panel); }
 button:hover { border-color: var(--accent); }
+button:disabled { opacity: 0.6; cursor: default; }
+body.action-busy button { pointer-events: none; opacity: 0.6; cursor: default; }
 button.primary { border-color: var(--accent); color: var(--accent); }
 button.danger { border-color: var(--bad); color: var(--bad); }
 .pill {

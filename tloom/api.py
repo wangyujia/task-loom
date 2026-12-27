@@ -174,8 +174,8 @@ def make_handler(core: Core, feishu: FeishuConnector):
             self.wfile.write(raw)
 
         def _file(self, name: str, mime: str) -> None:
-            path = os.path.abspath(os.path.join(CLIENT_DIR, name))
-            if not path.startswith(CLIENT_DIR) or not os.path.isfile(path):
+            path = _safe_join(CLIENT_DIR, name)
+            if not path or not os.path.isfile(path):
                 return self._json({"error": "not found"}, 404)
             with open(path, "rb") as fh:
                 raw = fh.read()
@@ -192,6 +192,17 @@ def make_handler(core: Core, feishu: FeishuConnector):
 def serve(core: Core, feishu: FeishuConnector, host: str, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), make_handler(core, feishu))
     return server
+
+
+def _safe_join(root: str, name: str) -> str | None:
+    root_real = os.path.realpath(root)
+    candidate = os.path.realpath(os.path.join(root_real, name))
+    try:
+        if os.path.commonpath([root_real, candidate]) != root_real:
+            return None
+    except ValueError:
+        return None
+    return candidate
 
 
 def _read_artifacts(artifacts: dict[str, Any]) -> dict[str, str]:
