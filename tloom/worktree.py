@@ -67,6 +67,7 @@ def prepare_worktree(cfg: dict[str, Any], envelope: dict[str, Any]) -> dict[str,
     continued = bool(envelope.get("continued"))
 
     if os.path.isdir(wsl_wt):
+        _make_gitdir_portable(wsl_wt)
         _assert_reusable(wsl_wt, input_commit, branch, mode, continued)
         return {
             "win": win_wt,
@@ -78,14 +79,41 @@ def prepare_worktree(cfg: dict[str, Any], envelope: dict[str, Any]) -> dict[str,
     existing = git(repo_wsl, "branch", "--list", branch).stdout.strip()
     if existing:
         git(repo_wsl, "worktree", "add", wsl_wt, branch)
+        _make_gitdir_portable(wsl_wt)
         _assert_reusable(wsl_wt, input_commit, branch, mode, continued)
     else:
         git(repo_wsl, "worktree", "add", "-b", branch, wsl_wt, input_commit)
+        _make_gitdir_portable(wsl_wt)
     git(wsl_wt, "config", "core.filemode", "false", check=False)
     head = git(wsl_wt, "rev-parse", "HEAD").stdout.strip()
     if not is_ancestor(wsl_wt, input_commit, head):
         raise CoreError("工作树提交不是输入提交的后代，停止交接", code="worktree-conflict")
     return {"win": win_wt, "wsl": wsl_wt, "branch": branch, "head": head}
+
+
+def _make_gitdir_portable(wsl_wt: str) -> None:
+    """Use a relative gitdir in the worktree .git file so Windows git also resolves it.
+
+    `git worktree add` from WSL on /mnt/c writes an absolute /mnt/c gitdir path;
+    Windows executables (CLIs and git) cannot resolve that path. Relative paths
+    work from both WSL and Windows because the worktree and repo share a drive.
+    """
+    pointer = os.path.join(wsl_wt, ".git")
+    if not os.path.isfile(pointer):
+        return
+    try:
+        with open(pointer, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return
+    if not raw.startswith("gitdir:"):
+        return
+    target = raw[len("gitdir:") :].strip()
+    if not target or not os.path.isabs(target):
+        return
+    relative = os.path.relpath(target, wsl_wt).replace(os.sep, "/")
+    with open(pointer, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"gitdir: {relative}\n")
 
 
 def _assert_reusable(

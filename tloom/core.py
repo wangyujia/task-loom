@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import uuid
 from typing import Any
 
@@ -31,6 +32,8 @@ from tloom.worktree import is_ancestor, resolve_commit
 
 TERMINAL = {"completed", "failed", "timeout", "cancelled"}
 ACTIVE_LEASE = {"claimed", "running"}
+CANCELLABLE = {"ready", "claimed", "running", "awaiting-approval"}
+RETRIABLE = {"failed", "timeout", "cancelled"}
 WORKERS_DEFAULT = {"grok", "agy", "codebuddy", "hermes", "mock"}
 
 STATUS_SENTENCES = {
@@ -43,6 +46,7 @@ STATUS_SENTENCES = {
     "fail": "步骤「{step}」失败：{detail}",
     "timeout": "步骤「{step}」超时：{detail}",
     "complete": "步骤「{step}」已完成",
+    "cancel": "步骤「{step}」已取消：{detail}",
     "fork": "{detail}",
 }
 
@@ -113,6 +117,8 @@ class Core:
     def __init__(self, db: Database, cfg: dict[str, Any]):
         self.db = db
         self.cfg = cfg
+        self._inflight_guard = threading.Lock()
+        self._inflight: dict[str, threading.Event] = {}
         self.seed_defaults()
 
     def seed_defaults(self) -> None:
@@ -431,7 +437,110 @@ class Core:
             rows = self.db.query("SELECT * FROM approvals ORDER BY created_at DESC")
         return [dict(row) for row in rows]
 
+    # --- manual control: cancel / retry ---
+
+    def cancel_task(self, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        reason = str(payload.get("reason") or "").strip() or "用户取消"
+
+        def write(conn: sqlite3.Connection) -> None:
+            task = self._require_task(conn, task_id)
+            if task["status"] not in CANCELLABLE:
+                raise CoreError("步骤已结束，不能取消", code="conflict", status=409)
+            self._cancel_task_row(conn, task, reason)
+
+        self.db.immediate(write)
+        self._signal_inflight([task_id])
+        return self.get_task(task_id)
+
+    def cancel_run(self, run_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        reason = str(payload.get("reason") or "").strip() or "用户取消运行"
+
+        def write(conn: sqlite3.Connection) -> list[str]:
+            run = self._require_run(conn, run_id)
+            if run["status"] == "draft":
+                raise CoreError("草稿尚未启动，不能取消", code="conflict", status=409)
+            tasks = conn.execute(
+                "SELECT * FROM tasks WHERE parent = ? ORDER BY step_index",
+                (run_id,),
+            ).fetchall()
+            if not tasks:
+                raise CoreError("运行没有步骤任务", code="conflict", status=409)
+            cancelled: list[str] = []
+            for task in tasks:
+                if task["status"] in CANCELLABLE and self._cancel_task_row(conn, task, reason, cascade=False):
+                    cancelled.append(task["id"])
+            if not cancelled:
+                raise CoreError("运行已结束，没有可取消的步骤", code="conflict", status=409)
+            self._refresh_run(conn, run_id)
+            return cancelled
+
+        cancelled = self.db.immediate(write)
+        self._signal_inflight(cancelled)
+        return {"run": self.get_run(run_id), "cancelled": cancelled}
+
+    def retry_task(self, task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        def write(conn: sqlite3.Connection) -> None:
+            task = self._require_task(conn, task_id)
+            status = task["status"]
+            if status == "awaiting-approval":
+                raise CoreError("等待确认的步骤不能重试，请先同意或拒绝", code="conflict", status=409)
+            if status == "completed":
+                raise CoreError("已完成的步骤不需要重试；如需继续请 fork", code="conflict", status=409)
+            if status not in RETRIABLE:
+                raise CoreError("步骤仍在排队或执行中，不能重试", code="conflict", status=409)
+            if not self._deps_completed(conn, loads(task["depends_on"], [])):
+                raise CoreError("前置尚未完成，不能重试该步骤", code="conflict", status=409)
+            ts = now()
+            conn.execute(
+                """
+                UPDATE tasks SET status='ready', leased_until=NULL, error_type=NULL,
+                  error_message=NULL, updated_at=?
+                WHERE id=? AND status=?
+                """,
+                (ts, task_id, status),
+            )
+            self._add_event(conn, task, "retry", "手动重试")
+            if task["parent"]:
+                self._refresh_run(conn, task["parent"])
+
+        self.db.immediate(write)
+        return self.get_task(task_id)
+
     # --- scheduler primitives ---
+
+    def register_inflight(self, task_id: str) -> threading.Event:
+        """Track a dispatched execution so cancel can stop it and claims skip it."""
+        event = threading.Event()
+        with self._inflight_guard:
+            existing = self._inflight.get(task_id)
+            if existing is not None:
+                raise CoreError("任务已有进行中的派发", code="conflict", status=409)
+            self._inflight[task_id] = event
+        row = self.db.query_one("SELECT status FROM tasks WHERE id = ?", (task_id,))
+        if not row or row["status"] not in {"claimed", "running"}:
+            event.set()
+        return event
+
+    def unregister_inflight(self, task_id: str, event: threading.Event | None = None) -> None:
+        with self._inflight_guard:
+            current = self._inflight.get(task_id)
+            if current is None:
+                return
+            if event is not None and current is not event:
+                return
+            del self._inflight[task_id]
+
+    def inflight_task_ids(self) -> set[str]:
+        with self._inflight_guard:
+            return set(self._inflight)
+
+    def _signal_inflight(self, task_ids: list[str]) -> None:
+        with self._inflight_guard:
+            events = [self._inflight[task_id] for task_id in task_ids if task_id in self._inflight]
+        for event in events:
+            event.set()
 
     def recover_leases(self, skip_ids: set[str] | None = None) -> list[str]:
         recovered: list[str] = []
@@ -489,7 +598,7 @@ class Core:
         self.db.immediate(write)
         return recovered
 
-    def claim_one(self) -> dict[str, Any] | None:
+    def claim_one(self, exclude_ids: set[str] | None = None) -> dict[str, Any] | None:
         def write(conn: sqlite3.Connection) -> dict[str, Any] | None:
             ts = now()
             leased_until = ts + float(self.cfg.get("lease_seconds", 120))
@@ -505,11 +614,15 @@ class Core:
             ).fetchone()["n"]
             if active >= max_concurrent:
                 return None
+            blocked = set(exclude_ids or ())
+            blocked |= self.inflight_task_ids()
             candidates = conn.execute(
                 "SELECT * FROM tasks WHERE status = 'ready' ORDER BY created_at, step_index"
             ).fetchall()
             chosen = None
             for row in candidates:
+                if row["id"] in blocked:
+                    continue
                 if self._deps_completed(conn, loads(row["depends_on"], [])):
                     chosen = row
                     break
@@ -719,6 +832,8 @@ class Core:
                 raise CoreError("确认记录不存在", status=404)
             if row["status"] == "expired":
                 raise CoreError("确认已过期", code="expired", status=409)
+            if row["status"] == "cancelled":
+                raise CoreError("确认已取消", code="cancelled", status=409)
             if row["status"] != "pending":
                 return dict(row)
             ts = now()
@@ -1229,6 +1344,56 @@ class Core:
             self._cascade(conn, task["id"])
         if task["parent"]:
             self._refresh_run(conn, task["parent"])
+
+    def _cancel_task_row(
+        self,
+        conn: sqlite3.Connection,
+        task: sqlite3.Row | dict[str, Any],
+        reason: str,
+        cascade: bool = True,
+    ) -> bool:
+        ts = now()
+        cursor = conn.execute(
+            """
+            UPDATE tasks SET status='cancelled', leased_until=NULL,
+              error_type='cancelled', error_message=?, updated_at=?
+            WHERE id=? AND status IN ('ready', 'claimed', 'running', 'awaiting-approval')
+            """,
+            (reason, ts, task["id"]),
+        )
+        if cursor.rowcount == 0:
+            return False
+        self._cancel_pending_approvals(conn, task["id"], ts)
+        self._settle_pending_messages(conn, task["id"])
+        self._close_attempt(
+            conn,
+            task,
+            "cancelled",
+            error_type="cancelled",
+            error_message=reason,
+        )
+        self._add_event(conn, task, "cancel", reason)
+        if cascade:
+            self._cascade(conn, task["id"])
+        if task["parent"]:
+            self._refresh_run(conn, task["parent"])
+        return True
+
+    def _cancel_pending_approvals(self, conn: sqlite3.Connection, task_id: str, ts: float) -> None:
+        rows = conn.execute(
+            "SELECT approval_id FROM approvals WHERE task_id = ? AND status = 'pending'",
+            (task_id,),
+        ).fetchall()
+        for row in rows:
+            approval_id = row["approval_id"]
+            conn.execute(
+                "UPDATE approvals SET status='cancelled', decided_at=? WHERE approval_id=?",
+                (ts, approval_id),
+            )
+            conn.execute(
+                "UPDATE notifications SET status='cancelled' WHERE status='pending' AND payload LIKE ?",
+                (f"%{approval_id}%",),
+            )
 
     def _cascade(self, conn: sqlite3.Connection, task_id: str) -> None:
         pending = [task_id]

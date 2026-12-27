@@ -1,7 +1,22 @@
+const I18N = window.TLOOM_I18N || { "zh-CN": {} };
+const STATUS_KEYS = {
+  draft: "status_draft",
+  ready: "status_ready",
+  claimed: "status_claimed",
+  running: "status_running",
+  "awaiting-approval": "status_awaiting",
+  completed: "status_completed",
+  failed: "status_failed",
+  timeout: "status_timeout",
+  cancelled: "status_cancelled",
+  incomplete: "status_incomplete",
+};
+
 const state = {
   templates: [],
   runs: [],
   singles: [],
+  allTasks: [],
   approvals: [],
   selected: null,
   currentRun: null,
@@ -14,7 +29,29 @@ const state = {
   composerCaret: null,
   detailScrollTop: 0,
   formScrollTop: 0,
+  health: "connecting",
 };
+
+function lang() {
+  return localStorage.getItem("tloom-lang") === "en" ? "en" : "zh-CN";
+}
+
+function t(key, vars) {
+  const table = I18N[lang()] || I18N["zh-CN"];
+  let text = table[key];
+  if (text === undefined) {
+    text = (I18N["zh-CN"] || {})[key];
+  }
+  if (text === undefined) {
+    return key;
+  }
+  if (vars) {
+    for (const [name, value] of Object.entries(vars)) {
+      text = text.replaceAll(`{${name}}`, String(value));
+    }
+  }
+  return text;
+}
 
 async function api(path, options) {
   const res = await fetch(path, {
@@ -23,23 +60,13 @@ async function api(path, options) {
   });
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.error || "请求失败");
+    throw new Error(data.error || t("err_request_failed"));
   }
   return data;
 }
 
 function statusLabel(status) {
-  return {
-    draft: "草稿",
-    ready: "排队",
-    claimed: "已领取",
-    running: "执行中",
-    "awaiting-approval": "等待确认",
-    completed: "已完成",
-    failed: "失败",
-    timeout: "超时",
-    cancelled: "已取消",
-  }[status] || status;
+  return STATUS_KEYS[status] ? t(STATUS_KEYS[status]) : status;
 }
 
 function el(html) {
@@ -50,7 +77,7 @@ function el(html) {
 
 function showError(err) {
   const banner = document.getElementById("banner");
-  banner.textContent = err && err.message ? err.message : String(err || "请求失败");
+  banner.textContent = err && err.message ? err.message : String(err || t("err_request_failed"));
   banner.classList.remove("hidden");
 }
 
@@ -58,6 +85,14 @@ function clearError() {
   const banner = document.getElementById("banner");
   banner.textContent = "";
   banner.classList.add("hidden");
+}
+
+function renderHealth() {
+  const node = document.getElementById("health");
+  if (!node) {
+    return;
+  }
+  node.textContent = t(`health_${state.health}`);
 }
 
 function isEditingDraft() {
@@ -118,16 +153,19 @@ async function refresh() {
   captureLiveViewState();
   try {
     await api("/api/health");
-    document.getElementById("health").textContent = "核心已连接";
+    state.health = "ok";
   } catch (err) {
-    document.getElementById("health").textContent = "核心未连接";
+    state.health = "down";
+    renderHealth();
     showError(err);
     return;
   }
+  renderHealth();
   try {
     state.templates = await api("/api/templates");
     state.runs = await api("/api/runs");
-    state.singles = await api("/api/tasks");
+    state.allTasks = await api("/api/tasks?singles=0");
+    state.singles = state.allTasks.filter((task) => !task.parent);
     state.approvals = await api("/api/approvals?status=pending");
     renderSidebar();
     renderTemplates();
@@ -153,29 +191,41 @@ function renderSidebar() {
     id: run.run_id,
     title: run.name,
     status: run.status,
-    meta: `${run.progress.completed}/${run.progress.total} · ${run.steps.length} 步`,
-  })), "当前没有草稿");
+    meta: t("meta_steps", {
+      done: run.progress.completed,
+      total: run.progress.total,
+      count: run.steps.length,
+    }),
+  })), t("empty_drafts"));
   renderList("run-active-list", activeRuns.map((run) => ({
     type: "run",
     id: run.run_id,
     title: run.name,
     status: run.status,
-    meta: `${run.progress.completed}/${run.progress.total} · 当前 ${run.current_step ? run.current_step.name : "无"}`,
-  })), "当前没有进行中的运行");
+    meta: t("meta_current", {
+      done: run.progress.completed,
+      total: run.progress.total,
+      name: run.current_step ? run.current_step.name : t("none"),
+    }),
+  })), t("empty_active"));
   renderList("run-done-list", doneRuns.map((run) => ({
     type: "run",
     id: run.run_id,
     title: run.name,
     status: run.status,
-    meta: `${run.progress.completed}/${run.progress.total} 步`,
-  })), "当前没有已结束的运行");
+    meta: t("meta_steps", {
+      done: run.progress.completed,
+      total: run.progress.total,
+      count: run.steps.length,
+    }),
+  })), t("empty_done"));
   renderList("single-list", state.singles.map((task) => ({
     type: "task",
     id: task.id,
     title: task.goal,
     status: task.status,
     meta: `${task.id} · ${task.worker}`,
-  })), "当前没有单步任务");
+  })), t("empty_singles"));
 }
 
 function renderList(containerId, items, emptyText) {
@@ -191,7 +241,7 @@ function renderList(containerId, items, emptyText) {
       <div class="card ${chosen ? "selected" : ""}">
         <div class="row">
           <strong>${escapeHtml(item.title)}</strong>
-          <span class="status ${escapeAttr(item.status)}">${statusLabel(item.status)}</span>
+          <span class="status ${escapeAttr(item.status)}">${escapeHtml(statusLabel(item.status))}</span>
         </div>
         <div class="muted">${escapeHtml(item.meta)}</div>
       </div>
@@ -204,7 +254,7 @@ function renderList(containerId, items, emptyText) {
 function select(type, id) {
   captureComposer();
   if (isEditingDraft()) {
-    showError(new Error("草稿正在编辑，请先保存或放弃修改"));
+    showError(new Error(t("err_draft_editing")));
     return;
   }
   state.detailDirty = false;
@@ -252,26 +302,26 @@ function renderDraftForm(run) {
     <div class="detail-head">
       <div class="row">
         <h3>${escapeHtml(run.name)}</h3>
-        <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
+        <span class="status ${escapeAttr(run.status)}">${escapeHtml(statusLabel(run.status))}</span>
       </div>
-      <div class="muted">草稿副本 · revision ${escapeHtml(run.revision)} · 保存不派发</div>
+      <div class="muted">${escapeHtml(t("draft_meta", { revision: run.revision }))}</div>
     </div>
     <form id="edit-run" class="detail-form stack">
-      <label>名称<input name="name" value="${escapeAttr(run.name || "")}"></label>
-      <label>目标<input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="本次目标"></label>
-      <label>仓库<input name="repo" value="${escapeAttr(run.repo || "")}"></label>
-      <label>起始引用<input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
-      <label>工作树策略
+      <label>${escapeHtml(t("label_name"))}<input name="name" value="${escapeAttr(run.name || "")}"></label>
+      <label>${escapeHtml(t("label_goal"))}<input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="${escapeAttr(t("goal_ph"))}"></label>
+      <label>${escapeHtml(t("label_repo"))}<input name="repo" value="${escapeAttr(run.repo || "")}"></label>
+      <label>${escapeHtml(t("label_base_ref"))}<input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
+      <label>${escapeHtml(t("label_worktree_mode"))}
         <select name="worktree_mode">
-          <option value="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>每步独立工作树</option>
-          <option value="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>本次运行串行共用</option>
+          <option value="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>${escapeHtml(t("per_step"))}</option>
+          <option value="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>${escapeHtml(t("per_run"))}</option>
         </select>
       </label>
-      <label>步骤 JSON<textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
+      <label>${escapeHtml(t("label_steps_json"))}<textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
       <div class="row">
-        <button type="button" id="start-run" class="primary">开始运行</button>
-        <button type="submit">保存草稿</button>
-        <button type="button" id="discard-draft">放弃修改</button>
+        <button type="button" id="start-run" class="primary">${escapeHtml(t("start_run"))}</button>
+        <button type="submit">${escapeHtml(t("save_draft"))}</button>
+        <button type="button" id="discard-draft">${escapeHtml(t("discard_draft"))}</button>
       </div>
     </form>
   `;
@@ -286,7 +336,7 @@ function renderDraftForm(run) {
     try {
       steps = JSON.parse(form.steps.value);
     } catch (err) {
-      throw new Error(`步骤 JSON 解析失败：${err.message}`);
+      throw new Error(t("err_steps_json", { error: err.message }));
     }
     return {
       revision: run.revision,
@@ -349,15 +399,29 @@ function renderConversation(item, messages, kind) {
   const viewKey = isRun ? `run:${item.run_id}` : `task:${item.id}`;
   const steps = isRun ? (item.tasks || []) : [item];
   const current = isRun ? item.current_step : {
-    name: "单步任务",
+    name: t("single_task"),
     status: item.status,
     worker: ["claimed", "running"].includes(item.status) ? item.worker : null,
     queued_worker: item.worker,
   };
-  const agent = current && current.worker ? current.worker : "无执行中 Agent";
+  const agent = current && current.worker ? current.worker : t("no_agent");
   const pending = (state.approvals || []).filter((approval) =>
     isRun ? approval.run_id === item.run_id : approval.task_id === item.id
   );
+  const runActive = isRun && ["running", "awaiting-approval"].includes(item.status);
+  const taskActive = !isRun && ["ready", "claimed", "running", "awaiting-approval"].includes(item.status);
+  const taskRetriable = !isRun && canRetryTask(item, state.allTasks);
+  const headActions = [
+    runActive
+      ? `<button type="button" class="danger" data-cancel-run="${escapeAttr(item.run_id)}">${escapeHtml(t("cancel_run"))}</button>`
+      : "",
+    taskActive
+      ? `<button type="button" class="danger" data-cancel-task="${escapeAttr(item.id)}">${escapeHtml(t("cancel_task"))}</button>`
+      : "",
+    taskRetriable
+      ? `<button type="button" data-retry-task="${escapeAttr(item.id)}">${escapeHtml(t("retry"))}</button>`
+      : "",
+  ].join("");
   const blocks = steps.map((step, index) => {
     const stepMessages = messages.filter((msg) => msg.task_id === step.id);
     const stepApprovals = pending.filter((approval) => approval.task_id === step.id);
@@ -365,20 +429,23 @@ function renderConversation(item, messages, kind) {
     const headerLeft = isRun
       ? `<strong>${index + 1}. ${escapeHtml(step.step_name || step.goal)}</strong>`
       : `<strong>${escapeHtml(step.goal)}</strong>`;
+    const agentText = stepAgent
+      ? t("current_agent", { agent: stepAgent })
+      : t("agent", { agent: step.worker });
     return `
       <div class="step-block" data-step="${escapeAttr(step.id)}">
         <div class="step-head">
           <div>
             ${headerLeft}
-            <div class="muted">${escapeHtml(step.id)} · ${stepAgent ? "当前 Agent: " + escapeHtml(stepAgent) : "Agent: " + escapeHtml(step.worker)}</div>
+            <div class="muted">${escapeHtml(step.id)} · ${escapeHtml(agentText)}</div>
           </div>
-          <span class="status ${escapeAttr(step.status)}">${statusLabel(step.status)}</span>
+          <span class="status ${escapeAttr(step.status)}">${escapeHtml(statusLabel(step.status))}</span>
         </div>
         <div class="timeline">
           ${stepMessages.map(renderMessage).join("")}
           ${stepApprovals.map(renderApprovalCard).join("")}
         </div>
-        ${stepAttempts(step)}
+        ${stepAttempts(step, isRun, steps)}
       </div>
     `;
   }).join("");
@@ -388,31 +455,41 @@ function renderConversation(item, messages, kind) {
       <div class="step-block run-level" data-run-notes="1">
         <div class="step-head">
           <div>
-            <strong>运行消息</strong>
-            <div class="muted">不属于具体步骤的对话</div>
+            <strong>${escapeHtml(t("run_messages"))}</strong>
+            <div class="muted">${escapeHtml(t("run_messages_desc"))}</div>
           </div>
         </div>
         <div class="timeline">${runLevel.map(renderMessage).join("")}</div>
       </div>
     `
     : "";
-  const bodyContent = blocks + runLevelBlock || `<div class="muted">暂无内容</div>`;
-  const hint = composerHint(item.status);
+  const bodyContent = blocks + runLevelBlock || `<div class="muted">${escapeHtml(t("no_content"))}</div>`;
+  const hint = t(composerHint(item.status));
+  const headerMeta = isRun
+    ? t("run_meta", {
+        done: item.progress.completed,
+        total: item.progress.total,
+        name: current ? current.name : t("none"),
+        agent,
+        mode: item.worktree_mode,
+      })
+    : `${item.id} · ${agent} · ${item.repo || ""}`;
   detail.innerHTML = `
     <div class="detail-head">
       <div class="row">
         <h3>${escapeHtml(isRun ? item.name : item.goal)}</h3>
-        <span class="status ${escapeAttr(item.status)}">${statusLabel(item.status)}</span>
+        <div class="row">
+          <span class="status ${escapeAttr(item.status)}">${escapeHtml(statusLabel(item.status))}</span>
+          ${headActions}
+        </div>
       </div>
-      <div class="muted">${isRun
-        ? `${item.progress.completed}/${item.progress.total} 步 · 当前 ${escapeHtml(current ? current.name : "无")} · ${escapeHtml(agent)} · ${escapeHtml(item.worktree_mode)}`
-        : `${escapeHtml(item.id)} · ${escapeHtml(agent)} · ${escapeHtml(item.repo || "")}`}</div>
+      <div class="muted">${escapeHtml(headerMeta)}</div>
     </div>
     <div class="detail-body">${bodyContent}</div>
     <div class="composer-hint">${escapeHtml(hint)}</div>
     <form id="composer" class="composer">
-      <textarea id="composer-input" rows="2" placeholder="发送用户干预消息（自由文本不会放行审批）"></textarea>
-      <button type="submit" class="primary">发送</button>
+      <textarea id="composer-input" rows="2" placeholder="${escapeAttr(t("composer_ph"))}"></textarea>
+      <button type="submit" class="primary">${escapeHtml(t("send"))}</button>
     </form>
   `;
   detail.dataset.viewKey = viewKey;
@@ -461,62 +538,84 @@ function renderConversation(item, messages, kind) {
 
 function composerHint(status) {
   if (status === "awaiting-approval") {
-    return "等待确认：消息会立刻记录，但自由文本不自动当成同意或拒绝；请使用下方卡片做决定。";
+    return "hint_awaiting";
   }
   if (status === "ready" || status === "claimed") {
-    return "当前步骤尚未领取：消息会记入对话，并在随后派发时追加进 prompt。";
+    return "hint_ready";
   }
   if (status === "running") {
-    return "正在执行 CLI：消息先记录，当前尝试结束后若再次派发则并入下一次 prompt。";
+    return "hint_running";
   }
-  return "运行已结束或步骤已终止：消息只记入对话；fork 请点击对应步骤的按钮。";
+  return "hint_terminal";
 }
 
 function renderMessage(msg) {
-  const label = { system: "核心", assistant: "角色", user: "用户" }[msg.role] || msg.role;
+  const roleKey = { system: "role_system", assistant: "role_assistant", user: "role_user" }[msg.role];
+  const label = roleKey ? t(roleKey) : msg.role;
   return `<div class="msg ${escapeAttr(msg.role)}"><div class="msg-meta">${escapeHtml(label)} · ${escapeHtml(msg.kind)}</div>${escapeHtml(msg.content)}</div>`;
 }
 
 function renderApprovalCard(approval) {
   const note = approval.note
-    ? `<div class="muted">说明：${escapeHtml(approval.note)}</div>`
+    ? `<div class="muted">${escapeHtml(t("approval_note", { note: approval.note }))}</div>`
     : "";
   return `
     <div class="approval-card">
-      <strong>等待确认</strong>
+      <strong>${escapeHtml(t("awaiting_confirm"))}</strong>
       <div>${escapeHtml(approval.summary)}</div>
       ${note}
       <div class="muted">${escapeHtml(approval.approval_id)} · ${escapeHtml(approval.timing)} · ${escapeHtml(approval.action)}</div>
       <div class="actions">
-        <button type="button" class="primary" data-approve="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">同意</button>
-        <button type="button" class="danger" data-reject="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">拒绝</button>
+        <button type="button" class="primary" data-approve="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">${escapeHtml(t("approve"))}</button>
+        <button type="button" class="danger" data-reject="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">${escapeHtml(t("reject"))}</button>
       </div>
     </div>
   `;
 }
 
-function stepAttempts(step) {
+function depsCompleted(task, tasks) {
+  const depends = task.depends_on || [];
+  if (!depends.length) {
+    return true;
+  }
+  const statuses = new Map((tasks || []).map((item) => [item.id, item.status]));
+  return depends.every((id) => statuses.get(id) === "completed");
+}
+
+function canRetryTask(task, tasks) {
+  if (!["failed", "timeout", "cancelled"].includes(task.status)) {
+    return false;
+  }
+  return depsCompleted(task, tasks);
+}
+
+function stepAttempts(step, isRun, siblingTasks) {
   const attempts = step.attempts || [];
-  if (!attempts.length && !step.error_message) {
+  const canRetryStep = isRun && canRetryTask(step, siblingTasks);
+  if (!attempts.length && !step.error_message && !canRetryStep) {
     return "";
   }
   const canFork = step.status === "completed";
   const picks = attempts.map((item) => {
     const selected = Number(state.selectedAttempts[step.id]) === Number(item.attempt) ? "primary" : "";
-    const pick = `<button type="button" class="attempt-pick ${selected}" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">第 ${escapeHtml(item.attempt)} 次 · ${escapeHtml(item.status)}</button>`;
+    const label = t("attempt_label", { attempt: item.attempt, status: statusLabel(item.status) });
+    const pick = `<button type="button" class="attempt-pick ${selected}" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">${escapeHtml(label)}</button>`;
     const fork = canFork && item.output_commit
-      ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">从这次 fork</button>`
+      ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">${escapeHtml(t("fork_this"))}</button>`
       : "";
     return `<span class="attempt-item">${pick}${fork}</span>`;
   }).join("");
   const error = step.error_message
-    ? `<div class="error-line">失败原因: ${escapeHtml(step.error_type || "")} ${escapeHtml(step.error_message)}</div>`
+    ? `<div class="error-line">${escapeHtml(t("failure_reason", { type: step.error_type || "", message: step.error_message }))}</div>`
+    : "";
+  const retry = canRetryStep
+    ? `<button type="button" class="retry-step" data-retry-task="${escapeAttr(step.id)}">${escapeHtml(t("retry_step"))}</button>`
     : "";
   const fallbackFork = !attempts.some((item) => item.output_commit)
     && step.status === "completed" && step.output_commit
-    ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}">从这次提交 fork</button>`
+    ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}">${escapeHtml(t("fork_commit"))}</button>`
     : "";
-  return `<div class="attempts"><div class="attempt-picks">${picks}${fallbackFork}</div>${error}</div>`;
+  return `<div class="attempts"><div class="attempt-picks">${picks}${retry}${fallbackFork}</div>${error}</div>`;
 }
 
 function bindStepActions(root) {
@@ -562,6 +661,54 @@ function bindStepActions(root) {
       }
     };
   });
+  root.querySelectorAll("[data-cancel-run]").forEach((button) => {
+    button.onclick = async () => {
+      if (!window.confirm(t("confirm_cancel_run"))) {
+        return;
+      }
+      try {
+        clearError();
+        await api(`/api/runs/${button.dataset.cancelRun}/cancel`, {
+          method: "POST",
+          body: "{}",
+        });
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
+  root.querySelectorAll("[data-cancel-task]").forEach((button) => {
+    button.onclick = async () => {
+      if (!window.confirm(t("confirm_cancel_task"))) {
+        return;
+      }
+      try {
+        clearError();
+        await api(`/api/tasks/${button.dataset.cancelTask}/cancel`, {
+          method: "POST",
+          body: "{}",
+        });
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
+  root.querySelectorAll("[data-retry-task]").forEach((button) => {
+    button.onclick = async () => {
+      try {
+        clearError();
+        await api(`/api/tasks/${button.dataset.retryTask}/retry`, {
+          method: "POST",
+          body: "{}",
+        });
+        await refresh();
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
 }
 
 async function showAttempt(taskId, attempt, host) {
@@ -576,9 +723,13 @@ async function showAttempt(taskId, attempt, host) {
   box.dataset.attempt = String(attempt);
   const texts = detail.artifact_texts || {};
   const error = detail.error_message
-    ? `<div class="error-line">失败原因: ${escapeHtml(detail.error_type || "")} ${escapeHtml(detail.error_message)}</div>`
+    ? `<div class="error-line">${escapeHtml(t("failure_reason", { type: detail.error_type || "", message: detail.error_message }))}</div>`
     : "";
-  const commits = `<div class="muted">输入 ${escapeHtml(detail.input_commit || "无")} · 输出 ${escapeHtml(detail.output_commit || "无")} · ${escapeHtml(detail.status)}</div>`;
+  const commits = `<div class="muted">${escapeHtml(t("attempt_commits", {
+    input: detail.input_commit || t("none"),
+    output: detail.output_commit || t("none"),
+    status: statusLabel(detail.status),
+  }))}</div>`;
   const blocks = ["prompt", "summary", "log", "diff"].map((key) =>
     texts[key] ? `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>` : ""
   ).join("");
@@ -648,8 +799,12 @@ function renderTemplates() {
     root.appendChild(el(`
       <div class="card">
         <strong>${escapeHtml(tpl.name)}</strong>
-        <div class="muted">v${escapeHtml(tpl.version)} · ${escapeHtml(tpl.worktree_mode)} · ${tpl.steps.length} 步</div>
-        <div class="actions"><button type="button" data-edit="${escapeAttr(tpl.template_id)}">编辑</button></div>
+        <div class="muted">${escapeHtml(t("template_meta", {
+          version: tpl.version,
+          mode: tpl.worktree_mode,
+          steps: tpl.steps.length,
+        }))}</div>
+        <div class="actions"><button type="button" data-edit="${escapeAttr(tpl.template_id)}">${escapeHtml(t("edit"))}</button></div>
       </div>
     `));
     select.appendChild(el(`<option value="${escapeAttr(tpl.template_id)}">${escapeHtml(tpl.name)}</option>`));
@@ -683,6 +838,17 @@ function escapeAttr(value) {
   return escapeHtml(value).replaceAll('"', "&quot;");
 }
 
+function applyStaticText() {
+  document.documentElement.lang = lang();
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+    node.placeholder = t(node.dataset.i18nPlaceholder);
+  });
+  renderHealth();
+}
+
 function applyPreferences() {
   const theme = localStorage.getItem("tloom-theme") || "dark";
   const effective = theme === "system"
@@ -690,7 +856,8 @@ function applyPreferences() {
     : theme;
   document.body.classList.toggle("theme-light", effective === "light");
   document.getElementById("theme-select").value = theme;
-  document.getElementById("lang-select").value = localStorage.getItem("tloom-lang") || "zh-CN";
+  document.getElementById("lang-select").value = lang();
+  applyStaticText();
 }
 
 document.getElementById("refresh").onclick = () => refresh();
@@ -706,6 +873,8 @@ document.getElementById("theme-select").onchange = (event) => {
 };
 document.getElementById("lang-select").onchange = (event) => {
   localStorage.setItem("tloom-lang", event.target.value);
+  applyPreferences();
+  refresh();
 };
 document.getElementById("new-template").onclick = () => {
   const form = document.getElementById("template-form");
@@ -716,12 +885,12 @@ document.getElementById("new-template").onclick = () => {
   form.steps.value = JSON.stringify([
     {
       key: "step-1",
-      name: "步骤 1",
+      name: t("default_step_name"),
       goal: "",
       worker: "grok",
       confirm_after: true,
       code_step: true,
-      acceptance: ["目标已完成且产物可复查"],
+      acceptance: [t("default_acceptance")],
       checks: [],
     },
   ], null, 2);

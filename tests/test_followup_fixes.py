@@ -152,7 +152,7 @@ class FollowupFixTest(unittest.TestCase):
         sched = Scheduler(self.core, self.cfg)
         calls = {"n": 0}
 
-        def slow_dispatch(envelope, cfg, timeout_seconds):
+        def slow_dispatch(envelope, cfg, timeout_seconds, cancel_event=None):
             calls["n"] += 1
             time.sleep(1.0)
             return {

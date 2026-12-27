@@ -8,12 +8,21 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 from tloom.core import Core
 from tloom.dispatch import dispatch, run_checks
+from tloom.errors import CoreError
 from tloom.paths import as_wsl
 from tloom.worktree import worktree_paths
+
+
+@dataclass
+class _Inflight:
+    future: Any
+    event: threading.Event
+    attempt: int | None
 
 
 class Scheduler:
@@ -23,7 +32,7 @@ class Scheduler:
         self._stop = threading.Event()
         self._lock_fh = None
         self._pool = ThreadPoolExecutor(max_workers=int(cfg.get("max_concurrent", 3)))
-        self._inflight: dict[str, Any] = {}
+        self._inflight: dict[str, _Inflight] = {}
         self._guard = threading.Lock()
 
     def acquire_lock(self) -> None:
@@ -54,6 +63,10 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._guard:
+            events = [entry.event for entry in self._inflight.values()]
+        for event in events:
+            event.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def loop(self) -> None:
@@ -69,22 +82,42 @@ class Scheduler:
         self._reap()
         with self._guard:
             skip_ids = set(self._inflight)
+        skip_ids |= self.core.inflight_task_ids()
         self.core.recover_leases(skip_ids)
         while True:
             with self._guard:
                 if len(self._inflight) >= int(self.cfg.get("max_concurrent", 3)):
                     break
-            claimed = self.core.claim_one()
+                local_inflight = set(self._inflight)
+            claimed = self.core.claim_one(exclude_ids=local_inflight)
             if not claimed:
                 break
-            prepared = self.core.prepare_dispatch(claimed["id"])
+            try:
+                prepared = self.core.prepare_dispatch(claimed["id"])
+            except CoreError:
+                continue
             if prepared["action"] != "dispatch":
                 continue
             envelope = prepared["envelope"]
             timeout = int((envelope.get("constraints") or {}).get("timeout_minutes") or 20) * 60
-            future = self._pool.submit(self._run_one, claimed["id"], envelope, timeout)
+            event = self.core.register_inflight(claimed["id"])
+            if event.is_set():
+                self.core.unregister_inflight(claimed["id"], event)
+                continue
+            future = self._pool.submit(
+                self._run_one, claimed["id"], envelope, timeout, event
+            )
+            entry = _Inflight(
+                future=future,
+                event=event,
+                attempt=envelope.get("attempt"),
+            )
+            task_id = claimed["id"]
+            future.add_done_callback(
+                lambda _fut, tid=task_id, ev=event: self.core.unregister_inflight(tid, ev)
+            )
             with self._guard:
-                self._inflight[claimed["id"]] = future
+                self._inflight[task_id] = entry
 
     def run_until_idle(self, timeout: float = 30) -> None:
         deadline = time.time() + timeout
@@ -100,17 +133,34 @@ class Scheduler:
             time.sleep(0.1)
         raise TimeoutError("调度未在时限内空闲")
 
-    def _run_one(self, task_id: str, envelope: dict[str, Any], timeout: float) -> None:
+    def _run_one(
+        self,
+        task_id: str,
+        envelope: dict[str, Any],
+        timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         stop_renew = threading.Event()
 
         def renew() -> None:
             while not stop_renew.wait(max(5, float(self.cfg.get("lease_seconds", 120)) / 3)):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 self.core.renew_lease(task_id)
 
         thread = threading.Thread(target=renew, daemon=True)
         thread.start()
         try:
-            result = dispatch(envelope, self.cfg, timeout_seconds=timeout + 5)
+            result = dispatch(
+                envelope,
+                self.cfg,
+                timeout_seconds=timeout + 5,
+                cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if result.get("status") == "cancelled":
+                return
             if result.get("status") == "success" and envelope.get("checks"):
                 constraints = envelope.get("constraints") or {}
                 repo = envelope.get("repo") or None
@@ -134,7 +184,10 @@ class Scheduler:
                         repo=repo,
                         commit=commit,
                         timeout=self.cfg.get("check_timeout_seconds", 60),
+                        cancel_event=cancel_event,
                     )
+            if cancel_event is not None and cancel_event.is_set():
+                return
             result["attempt"] = envelope.get("attempt")
             self.core.apply_result(task_id, result)
         finally:
@@ -142,23 +195,28 @@ class Scheduler:
 
     def _reap(self) -> None:
         with self._guard:
-            done = [task_id for task_id, future in self._inflight.items() if future.done()]
-            for task_id in done:
-                future = self._inflight.pop(task_id)
-                try:
-                    future.result()
-                except Exception as exc:
-                    task = self.core.get_task(task_id)
-                    self.core.apply_result(
-                        task_id,
-                        {
-                            "status": "failed",
-                            "exit_code": None,
-                            "artifacts": {},
-                            "output_commit": None,
-                            "approval_request": None,
-                            "acceptance_evidence": [],
-                            "attempt": task.get("attempt"),
-                            "error": {"type": "agent-error", "message": str(exc)},
-                        },
-                    )
+            done = [
+                (task_id, entry)
+                for task_id, entry in self._inflight.items()
+                if entry.future.done()
+            ]
+            for task_id, _entry in done:
+                self._inflight.pop(task_id, None)
+        for task_id, entry in done:
+            self.core.unregister_inflight(task_id, entry.event)
+            try:
+                entry.future.result()
+            except Exception as exc:
+                self.core.apply_result(
+                    task_id,
+                    {
+                        "status": "failed",
+                        "exit_code": None,
+                        "artifacts": {},
+                        "output_commit": None,
+                        "approval_request": None,
+                        "acceptance_evidence": [],
+                        "attempt": entry.attempt,
+                        "error": {"type": "agent-error", "message": str(exc)},
+                    },
+                )

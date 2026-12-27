@@ -9,5 +9,6 @@ build/
 *.db-journal
 .tloom-test/
 .tloom-runtime/
+phase0-evidence/
 tloom.exe
 client/host/tloom-host.exe

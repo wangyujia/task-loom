@@ -17,12 +17,14 @@ from tloom.scheduler import Scheduler
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tloom")
-    parser.add_argument("command", choices=["serve", "recover", "templates"])
+    parser.add_argument("command", choices=["serve", "recover", "templates", "gc"])
     parser.add_argument("--db")
     parser.add_argument("--lock")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--adapter-mode")
+    parser.add_argument("--days", type=float, default=7.0, help="gc: only worktrees older than this many days")
+    parser.add_argument("--apply", action="store_true", help="gc: actually remove planned worktrees")
     args = parser.parse_args(argv)
 
     overrides = {}
@@ -48,6 +50,43 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "recover":
         print(json.dumps(core.recover_leases(), ensure_ascii=False))
         return 0
+    if args.command == "gc":
+        from tloom.gc import apply_worktree_gc, plan_worktree_gc
+
+        if not args.apply:
+            plan = plan_worktree_gc(core, cfg, older_than_days=args.days)
+            output: dict[str, object] = {
+                "dry_run": True,
+                "older_than_days": args.days,
+                "worktrees_root": cfg.get("worktrees_root"),
+                "plan": plan,
+            }
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+            return 0
+        scheduler = Scheduler(core, cfg)
+        try:
+            scheduler.acquire_lock()
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            scheduler.stop()
+            return 2
+        try:
+            plan = plan_worktree_gc(core, cfg, older_than_days=args.days)
+            removed = apply_worktree_gc(
+                plan, cfg, core, older_than_days=args.days
+            )
+        finally:
+            scheduler.stop()
+            scheduler.release_lock()
+        output = {
+            "dry_run": False,
+            "older_than_days": args.days,
+            "worktrees_root": cfg.get("worktrees_root"),
+            "plan": plan,
+            "removed": removed,
+        }
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        return 1 if any(not item.get("ok") for item in removed) else 0
 
     scheduler = Scheduler(core, cfg)
     try:

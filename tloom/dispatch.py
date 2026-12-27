@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 from tloom.paths import as_wsl
@@ -28,7 +29,16 @@ def run_with_timeout(
     timeout: float,
     cwd: str | None = None,
     input_text: str | None = None,
+    cancel_event: Any = None,
 ) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+            "timed_out": False,
+            "cancelled": True,
+        }
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if input_text is not None else None,
@@ -40,23 +50,50 @@ def run_with_timeout(
         cwd=cwd,
         start_new_session=True,
     )
-    try:
-        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
-        return {
-            "returncode": proc.returncode,
-            "stdout": stdout or "",
-            "stderr": stderr or "",
-            "timed_out": False,
-        }
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        stdout, stderr = proc.communicate()
-        return {
-            "returncode": proc.returncode,
-            "stdout": stdout or "",
-            "stderr": stderr or "",
-            "timed_out": True,
-        }
+    deadline = time.monotonic() + timeout
+    first = True
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            _kill_tree(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+            return {
+                "returncode": proc.returncode,
+                "stdout": stdout or "",
+                "stderr": stderr or "",
+                "timed_out": False,
+                "cancelled": True,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_tree(proc)
+            stdout, stderr = proc.communicate()
+            return {
+                "returncode": proc.returncode,
+                "stdout": stdout or "",
+                "stderr": stderr or "",
+                "timed_out": True,
+                "cancelled": False,
+            }
+        try:
+            if first:
+                first = False
+                stdout, stderr = proc.communicate(
+                    input=input_text, timeout=min(0.2, remaining)
+                )
+            else:
+                stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
+            return {
+                "returncode": proc.returncode,
+                "stdout": stdout or "",
+                "stderr": stderr or "",
+                "timed_out": False,
+                "cancelled": False,
+            }
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _kill_tree(proc: subprocess.Popen[str]) -> None:
@@ -93,7 +130,14 @@ def _kill_descendants(pid: int) -> None:
             pass
 
 
-def dispatch(envelope: dict[str, Any], cfg: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+def dispatch(
+    envelope: dict[str, Any],
+    cfg: dict[str, Any],
+    timeout_seconds: float,
+    cancel_event: Any = None,
+) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result(envelope)
     worker = envelope.get("worker") or "grok"
     script = adapter_script(worker, cfg)
     if not os.path.isfile(script):
@@ -115,7 +159,10 @@ def dispatch(envelope: dict[str, Any], cfg: dict[str, Any], timeout_seconds: flo
             ["bash", script, env_path, result_path],
             timeout=timeout_seconds,
             cwd=ROOT,
+            cancel_event=cancel_event,
         )
+        if proc.get("cancelled"):
+            return _cancelled_result(envelope)
         if proc["timed_out"]:
             return {
                 "status": "timeout",
@@ -143,6 +190,18 @@ def dispatch(envelope: dict[str, Any], cfg: dict[str, Any], timeout_seconds: flo
                 "message": (proc["stderr"] or proc["stdout"] or "adapter 没有返回 result")[-4000:],
             },
         }
+
+
+def _cancelled_result(envelope: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": "cancelled",
+        "exit_code": None,
+        "artifacts": {},
+        "output_commit": envelope.get("input_commit"),
+        "approval_request": None,
+        "acceptance_evidence": [],
+        "error": {"type": "cancelled", "message": "已取消"},
+    }
 
 
 def _public_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -229,6 +288,7 @@ def run_checks(
     repo: str | None = None,
     commit: str | None = None,
     timeout: float | None = None,
+    cancel_event: Any = None,
 ) -> list[dict[str, Any]]:
     checks = envelope.get("checks") or []
     if not checks:
@@ -245,6 +305,8 @@ def run_checks(
     evidence = []
     try:
         for check in checks:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             command = check_command(check)
             if not command:
                 evidence.append({"check": check, "ok": False, "output": "空检查"})
@@ -267,7 +329,10 @@ def run_checks(
                 ["bash", "-c", command],
                 timeout=timeout_seconds,
                 cwd=cwd,
+                cancel_event=cancel_event,
             )
+            if proc.get("cancelled"):
+                break
             output = (proc.get("stdout") or "") + (proc.get("stderr") or "")
             if proc["timed_out"]:
                 evidence.append(

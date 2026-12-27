@@ -40,7 +40,7 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     return self._file("index.html", "text/html; charset=utf-8")
                 if parsed.path.startswith("/client/"):
                     return self._file(parsed.path[len("/client/") :], _mime(parsed.path))
-                if parsed.path in {"/app.js", "/styles.css"}:
+                if parsed.path in {"/app.js", "/styles.css", "/i18n.js"}:
                     return self._file(parsed.path.lstrip("/"), _mime(parsed.path))
                 if parsed.path == "/api/health":
                     return self._json({"ok": True, "service": "tloom"})
@@ -104,10 +104,19 @@ def make_handler(core: Core, feishu: FeishuConnector):
                 if parsed.path.endswith("/start") and parsed.path.startswith("/api/runs/"):
                     run_id = parsed.path.split("/")[3]
                     return self._json(core.start_run(run_id, body))
+                if parsed.path.endswith("/cancel") and parsed.path.startswith("/api/runs/"):
+                    run_id = parsed.path.split("/")[3]
+                    return self._json(core.cancel_run(run_id, body))
                 if parsed.path == "/api/tasks":
                     text = body.get("text")
                     payload = propose_envelope(text, core.cfg) if text else body
                     return self._json(core.submit_single(payload), 201)
+                if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/cancel"):
+                    task_id = parsed.path.split("/")[3]
+                    return self._json(core.cancel_task(task_id, body))
+                if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/retry"):
+                    task_id = parsed.path.split("/")[3]
+                    return self._json(core.retry_task(task_id, body))
                 if parsed.path.startswith("/api/tasks/") and parsed.path.endswith("/fork"):
                     task_id = parsed.path.split("/")[3]
                     return self._json(core.fork_task(task_id, body), 201)
