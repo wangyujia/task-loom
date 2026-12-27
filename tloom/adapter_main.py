@@ -86,7 +86,7 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             workdir = worktree
         elif envelope.get("repo"):
             workdir = _repo_workdir(envelope["repo"])
-        prompt = build_prompt(envelope, worktree)
+        prompt = build_prompt(envelope, worktree, extra=envelope.get("extra_prompt"))
         write_text(paths["prompt"], prompt)
         if envelope.get("resume"):
             result = _resume_gated_action(envelope, worktree, artifacts_dir)
@@ -164,24 +164,47 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
         return result
 
 
-def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> str:
+def build_prompt(
+    envelope: dict[str, Any],
+    worktree: dict[str, str] | None,
+    extra: list[str] | None = None,
+) -> str:
+    constraints = envelope.get("constraints") or {}
+    confirm_points = []
+    if envelope.get("confirm_before"):
+        confirm_points.append("执行前确认")
+    if envelope.get("confirm_after"):
+        confirm_points.append("执行后确认")
     lines = [
         f"任务: {envelope.get('goal')}",
         f"步骤: {envelope.get('step_name') or envelope.get('id')}",
+        f"Agent: {envelope.get('worker') or ''}",
         f"仓库: {envelope.get('repo') or ''}",
         f"输入提交: {envelope.get('input_commit') or ''}",
+        f"确认点: {'、'.join(confirm_points) if confirm_points else '无'}",
         "验收:",
     ]
     for item in envelope.get("acceptance") or []:
         lines.append(f"- {item}")
-    if envelope.get("inputs"):
-        lines.append("上游产物:")
-        lines.append(json.dumps(envelope["inputs"], ensure_ascii=False, indent=2))
-    lines.extend(
-        [
-            "约束: 只改当前工作树；不要 push；不要删仓库外文件；不要安装依赖，除非已经获得确认。",
-            "完成后给出简要结论。",
-        ]
+    lines.append("上游产物路径:")
+    upstream = False
+    for inp in envelope.get("inputs") or []:
+        upstream_artifacts = inp.get("artifacts") or {}
+        summary = f"- 任务 {inp.get('task_id')} 输出提交 {inp.get('output_commit') or ''}"
+        lines.append(summary)
+        for key in ("summary", "log", "diff", "prompt"):
+            path = upstream_artifacts.get(key)
+            if path:
+                lines.append(f"  {key}: {path}")
+                upstream = True
+    if not upstream:
+        lines.append("- 无")
+    lines.append("约束:")
+    lines.append(
+        f"- 只改当前工作树；push={constraints.get('push', 'forbidden')}；"
+        f"timeout_minutes={constraints.get('timeout_minutes', 20)}；"
+        f"code_step={bool(constraints.get('code_step', True))}；"
+        "不要删仓库外文件；不要安装依赖，除非已经获得确认。"
     )
     agents = None
     if worktree:
@@ -197,6 +220,9 @@ def build_prompt(envelope: dict[str, Any], worktree: dict[str, str] | None) -> s
         lines.append(f"当前工作树: {worktree.get('win') or worktree.get('wsl')}")
     if agents:
         lines.append(f"请遵守 {agents} 中的约定。")
+    for item in extra or []:
+        lines.append(item)
+    lines.append("完成后给出简要结论。")
     return "\n".join(lines)
 
 

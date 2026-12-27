@@ -2,10 +2,18 @@ const state = {
   templates: [],
   runs: [],
   singles: [],
+  approvals: [],
+  selected: null,
   currentRun: null,
   currentTask: null,
+  messages: [],
   selectedAttempts: {},
   detailDirty: false,
+  composerDraft: "",
+  composerFocused: false,
+  composerCaret: null,
+  detailScrollTop: 0,
+  formScrollTop: 0,
 };
 
 async function api(path, options) {
@@ -52,7 +60,62 @@ function clearError() {
   banner.classList.add("hidden");
 }
 
+function isEditingDraft() {
+  if (state.detailDirty) {
+    return true;
+  }
+  const active = document.activeElement;
+  const form = document.querySelector(".detail-form");
+  if (!active || !form || !form.contains(active)) {
+    return false;
+  }
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
+}
+
+function captureComposer() {
+  const composer = document.getElementById("composer-input");
+  if (composer) {
+    state.composerDraft = composer.value;
+    state.composerFocused = document.activeElement === composer;
+    if (state.composerFocused) {
+      state.composerCaret = [composer.selectionStart, composer.selectionEnd];
+    }
+  }
+}
+
+function currentViewKey() {
+  return state.selected ? `${state.selected.type}:${state.selected.id}` : "";
+}
+
+function captureLiveViewState() {
+  const detail = document.getElementById("detail");
+  if (!detail || detail.dataset.viewKey !== currentViewKey()) {
+    return;
+  }
+  captureComposer();
+  const body = detail.querySelector(".detail-body");
+  if (body) {
+    state.detailScrollTop = body.scrollTop;
+  }
+  const form = detail.querySelector(".detail-form");
+  if (form) {
+    state.formScrollTop = form.scrollTop;
+  }
+}
+
+function restoreDetailScroll() {
+  const body = document.querySelector("#detail .detail-body");
+  if (body) {
+    body.scrollTop = state.detailScrollTop || 0;
+  }
+  const form = document.querySelector("#detail .detail-form");
+  if (form) {
+    form.scrollTop = state.formScrollTop || 0;
+  }
+}
+
 async function refresh() {
+  captureLiveViewState();
   try {
     await api("/api/health");
     document.getElementById("health").textContent = "核心已连接";
@@ -65,132 +128,479 @@ async function refresh() {
     state.templates = await api("/api/templates");
     state.runs = await api("/api/runs");
     state.singles = await api("/api/tasks");
-    const approvals = await api("/api/approvals");
+    state.approvals = await api("/api/approvals?status=pending");
+    renderSidebar();
     renderTemplates();
-    renderRuns();
-    renderSingles();
-    renderApprovals(approvals);
-    if (state.currentRun && !isEditingDetail()) {
-      await openRun(state.currentRun.run_id, { preserveEdits: false });
-    } else if (state.currentTask && !isEditingDetail()) {
-      await openTask(state.currentTask.id);
+    if (state.selected && !isEditingDraft()) {
+      await renderSelected();
     }
   } catch (err) {
     showError(err);
   }
 }
 
-function isEditingDetail() {
-  if (state.detailDirty) {
-    return true;
-  }
-  const active = document.activeElement;
-  const detail = document.getElementById("detail");
-  if (!active || !detail || !detail.contains(active)) {
-    return false;
-  }
-  return ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
+function renderSidebar() {
+  const drafts = state.runs.filter((run) => run.status === "draft");
+  const activeRuns = state.runs.filter((run) =>
+    ["running", "awaiting-approval"].includes(run.status)
+  );
+  const doneRuns = state.runs.filter((run) =>
+    !["draft", "running", "awaiting-approval"].includes(run.status)
+  );
+  document.getElementById("draft-count").textContent = String(drafts.length);
+  renderList("draft-list", drafts.map((run) => ({
+    type: "run",
+    id: run.run_id,
+    title: run.name,
+    status: run.status,
+    meta: `${run.progress.completed}/${run.progress.total} · ${run.steps.length} 步`,
+  })), "当前没有草稿");
+  renderList("run-active-list", activeRuns.map((run) => ({
+    type: "run",
+    id: run.run_id,
+    title: run.name,
+    status: run.status,
+    meta: `${run.progress.completed}/${run.progress.total} · 当前 ${run.current_step ? run.current_step.name : "无"}`,
+  })), "当前没有进行中的运行");
+  renderList("run-done-list", doneRuns.map((run) => ({
+    type: "run",
+    id: run.run_id,
+    title: run.name,
+    status: run.status,
+    meta: `${run.progress.completed}/${run.progress.total} 步`,
+  })), "当前没有已结束的运行");
+  renderList("single-list", state.singles.map((task) => ({
+    type: "task",
+    id: task.id,
+    title: task.goal,
+    status: task.status,
+    meta: `${task.id} · ${task.worker}`,
+  })), "当前没有单步任务");
 }
 
-function renderTemplates() {
-  const root = document.getElementById("templates");
-  const select = document.getElementById("template-select");
-  const selected = select.value;
-  root.innerHTML = "";
-  select.innerHTML = "";
-  for (const tpl of state.templates) {
-    root.appendChild(el(`
-      <div class="card">
-        <strong>${escapeHtml(tpl.name)}</strong>
-        <div class="muted">v${escapeHtml(tpl.version)} · ${escapeHtml(tpl.worktree_mode)} · ${tpl.steps.length} 步</div>
-        <div class="actions">
-          <button data-edit="${escapeAttr(tpl.template_id)}">编辑</button>
-        </div>
-      </div>
-    `));
-    select.appendChild(el(`<option value="${escapeAttr(tpl.template_id)}">${escapeHtml(tpl.name)}</option>`));
-  }
-  if (selected && [...select.options].some((opt) => opt.value === selected)) {
-    select.value = selected;
-  }
-  root.querySelectorAll("[data-edit]").forEach((btn) => {
-    btn.onclick = () => editTemplate(btn.dataset.edit);
-  });
-}
-
-function renderRuns() {
-  const root = document.getElementById("runs");
-  root.innerHTML = "";
-  for (const run of state.runs) {
-    const current = run.current_step;
-    const agent = current && current.worker ? current.worker : "无执行中 Agent";
-    root.appendChild(el(`
-      <div class="card">
-        <div class="row">
-          <strong>${escapeHtml(run.name)}</strong>
-          <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
-        </div>
-        <div class="muted">${run.progress.completed}/${run.progress.total} · 当前 ${escapeHtml(current ? current.name : "无")} · ${escapeHtml(agent)}</div>
-        <div class="actions"><button data-open="${escapeAttr(run.run_id)}">打开</button></div>
-      </div>
-    `));
-  }
-  root.querySelectorAll("[data-open]").forEach((btn) => {
-    btn.onclick = () => openRun(btn.dataset.open, { preserveEdits: false }).catch(showError);
-  });
-}
-
-function renderSingles() {
-  const root = document.getElementById("singles");
-  root.innerHTML = "";
-  if (!state.singles.length) {
-    root.appendChild(el(`<div class="muted">当前没有单步任务</div>`));
-    return;
-  }
-  for (const task of state.singles) {
-    const agent = ["claimed", "running"].includes(task.status) ? task.worker : "无执行中 Agent";
-    root.appendChild(el(`
-      <div class="card">
-        <div class="row">
-          <strong>${escapeHtml(task.goal)}</strong>
-          <span class="status ${escapeAttr(task.status)}">${statusLabel(task.status)}</span>
-        </div>
-        <div class="muted">${escapeHtml(task.id)} · ${escapeHtml(agent)}</div>
-        <div class="actions"><button data-task="${escapeAttr(task.id)}">打开</button></div>
-      </div>
-    `));
-  }
-  root.querySelectorAll("[data-task]").forEach((btn) => {
-    btn.onclick = () => openTask(btn.dataset.task).catch(showError);
-  });
-}
-
-function renderApprovals(items) {
-  const root = document.getElementById("approvals");
+function renderList(containerId, items, emptyText) {
+  const root = document.getElementById(containerId);
   root.innerHTML = "";
   if (!items.length) {
-    root.appendChild(el(`<div class="muted">当前没有待确认项</div>`));
+    root.appendChild(el(`<div class="muted">${escapeHtml(emptyText)}</div>`));
     return;
   }
   for (const item of items) {
-    root.appendChild(el(`
-      <div class="card">
-        <div class="status awaiting-approval">等待确认</div>
-        <div>${escapeHtml(item.summary)}</div>
-        <div class="muted">${escapeHtml(item.approval_id)} · ${escapeHtml(item.timing)} · ${escapeHtml(item.action)}</div>
-        <div class="actions">
-          <button class="primary" data-approve="${escapeAttr(item.approval_id)}" data-ver="${escapeAttr(item.content_version)}">同意</button>
-          <button data-reject="${escapeAttr(item.approval_id)}" data-ver="${escapeAttr(item.content_version)}">拒绝</button>
+    const chosen = state.selected && state.selected.type === item.type && state.selected.id === item.id;
+    const card = el(`
+      <div class="card ${chosen ? "selected" : ""}">
+        <div class="row">
+          <strong>${escapeHtml(item.title)}</strong>
+          <span class="status ${escapeAttr(item.status)}">${statusLabel(item.status)}</span>
         </div>
+        <div class="muted">${escapeHtml(item.meta)}</div>
       </div>
-    `));
+    `);
+    card.onclick = () => select(item.type, item.id);
+    root.appendChild(card);
   }
-  root.querySelectorAll("[data-approve]").forEach((btn) => {
-    btn.onclick = () => decide(btn.dataset.approve, "approved", btn.dataset.ver);
+}
+
+function select(type, id) {
+  captureComposer();
+  if (isEditingDraft()) {
+    showError(new Error("草稿正在编辑，请先保存或放弃修改"));
+    return;
+  }
+  state.detailDirty = false;
+  state.composerDraft = "";
+  state.composerFocused = false;
+  state.composerCaret = null;
+  state.detailScrollTop = 0;
+  state.formScrollTop = 0;
+  state.selected = { type, id };
+  renderSidebar();
+  renderSelected().catch(showError);
+}
+
+async function renderSelected() {
+  if (!state.selected) {
+    return;
+  }
+  const { type, id } = state.selected;
+  if (type === "run") {
+    const run = await api(`/api/runs/${id}`);
+    state.currentRun = run;
+    state.currentTask = null;
+    if (run.status === "draft") {
+      renderDraftForm(run);
+      return;
+    }
+    const messages = await api(`/api/messages?run_id=${encodeURIComponent(id)}`);
+    state.messages = messages;
+    renderConversation(run, messages, "run");
+  } else {
+    const task = await api(`/api/tasks/${id}`);
+    state.currentTask = task;
+    state.currentRun = null;
+    const messages = await api(`/api/messages?task_id=${encodeURIComponent(id)}`);
+    state.messages = messages;
+    renderConversation(task, messages, "task");
+  }
+}
+
+function renderDraftForm(run) {
+  captureLiveViewState();
+  const detail = document.getElementById("detail");
+  const steps = run.tasks && run.tasks.length ? tasksToSteps(run.tasks) : run.steps;
+  detail.innerHTML = `
+    <div class="detail-head">
+      <div class="row">
+        <h3>${escapeHtml(run.name)}</h3>
+        <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
+      </div>
+      <div class="muted">草稿副本 · revision ${escapeHtml(run.revision)} · 保存不派发</div>
+    </div>
+    <form id="edit-run" class="detail-form stack">
+      <label>名称<input name="name" value="${escapeAttr(run.name || "")}"></label>
+      <label>目标<input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="本次目标"></label>
+      <label>仓库<input name="repo" value="${escapeAttr(run.repo || "")}"></label>
+      <label>起始引用<input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
+      <label>工作树策略
+        <select name="worktree_mode">
+          <option value="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>每步独立工作树</option>
+          <option value="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>本次运行串行共用</option>
+        </select>
+      </label>
+      <label>步骤 JSON<textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
+      <div class="row">
+        <button type="button" id="start-run" class="primary">开始运行</button>
+        <button type="submit">保存草稿</button>
+        <button type="button" id="discard-draft">放弃修改</button>
+      </div>
+    </form>
+  `;
+  detail.dataset.viewKey = `run:${run.run_id}`;
+  restoreDetailScroll();
+  const form = document.getElementById("edit-run");
+  form.addEventListener("input", () => {
+    state.detailDirty = true;
   });
-  root.querySelectorAll("[data-reject]").forEach((btn) => {
-    btn.onclick = () => decide(btn.dataset.reject, "rejected", btn.dataset.ver);
+  const draftPayload = () => {
+    let steps;
+    try {
+      steps = JSON.parse(form.steps.value);
+    } catch (err) {
+      throw new Error(`步骤 JSON 解析失败：${err.message}`);
+    }
+    return {
+      revision: run.revision,
+      name: form.name.value,
+      goal: form.goal.value,
+      repo: form.repo.value,
+      base_ref: form.base_ref.value,
+      worktree_mode: form.worktree_mode.value,
+      steps,
+    };
+  };
+  const saveDraft = async () => {
+    const saved = await api(`/api/runs/${run.run_id}`, {
+      method: "PUT",
+      body: JSON.stringify(draftPayload()),
+    });
+    run.revision = saved.revision;
+    state.detailDirty = false;
+    return saved;
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      clearError();
+      await saveDraft();
+      await refresh();
+    } catch (err) {
+      showError(err);
+    }
+  };
+  document.getElementById("start-run").onclick = async () => {
+    try {
+      clearError();
+      const saved = await saveDraft();
+      await api(`/api/runs/${run.run_id}/start`, {
+        method: "POST",
+        body: JSON.stringify({ revision: saved.revision }),
+      });
+      state.detailDirty = false;
+      await refresh();
+    } catch (err) {
+      showError(err);
+    }
+  };
+  document.getElementById("discard-draft").onclick = async () => {
+    try {
+      clearError();
+      state.detailDirty = false;
+      await renderSelected();
+    } catch (err) {
+      showError(err);
+    }
+  };
+}
+
+function renderConversation(item, messages, kind) {
+  captureLiveViewState();
+  const detail = document.getElementById("detail");
+  const isRun = kind === "run";
+  const viewKey = isRun ? `run:${item.run_id}` : `task:${item.id}`;
+  const steps = isRun ? (item.tasks || []) : [item];
+  const current = isRun ? item.current_step : {
+    name: "单步任务",
+    status: item.status,
+    worker: ["claimed", "running"].includes(item.status) ? item.worker : null,
+    queued_worker: item.worker,
+  };
+  const agent = current && current.worker ? current.worker : "无执行中 Agent";
+  const pending = (state.approvals || []).filter((approval) =>
+    isRun ? approval.run_id === item.run_id : approval.task_id === item.id
+  );
+  const blocks = steps.map((step, index) => {
+    const stepMessages = messages.filter((msg) => msg.task_id === step.id);
+    const stepApprovals = pending.filter((approval) => approval.task_id === step.id);
+    const stepAgent = ["claimed", "running"].includes(step.status) ? step.worker : null;
+    const headerLeft = isRun
+      ? `<strong>${index + 1}. ${escapeHtml(step.step_name || step.goal)}</strong>`
+      : `<strong>${escapeHtml(step.goal)}</strong>`;
+    return `
+      <div class="step-block" data-step="${escapeAttr(step.id)}">
+        <div class="step-head">
+          <div>
+            ${headerLeft}
+            <div class="muted">${escapeHtml(step.id)} · ${stepAgent ? "当前 Agent: " + escapeHtml(stepAgent) : "Agent: " + escapeHtml(step.worker)}</div>
+          </div>
+          <span class="status ${escapeAttr(step.status)}">${statusLabel(step.status)}</span>
+        </div>
+        <div class="timeline">
+          ${stepMessages.map(renderMessage).join("")}
+          ${stepApprovals.map(renderApprovalCard).join("")}
+        </div>
+        ${stepAttempts(step)}
+      </div>
+    `;
+  }).join("");
+  const runLevel = isRun ? messages.filter((msg) => !msg.task_id) : [];
+  const runLevelBlock = runLevel.length
+    ? `
+      <div class="step-block run-level" data-run-notes="1">
+        <div class="step-head">
+          <div>
+            <strong>运行消息</strong>
+            <div class="muted">不属于具体步骤的对话</div>
+          </div>
+        </div>
+        <div class="timeline">${runLevel.map(renderMessage).join("")}</div>
+      </div>
+    `
+    : "";
+  const bodyContent = blocks + runLevelBlock || `<div class="muted">暂无内容</div>`;
+  const hint = composerHint(item.status);
+  detail.innerHTML = `
+    <div class="detail-head">
+      <div class="row">
+        <h3>${escapeHtml(isRun ? item.name : item.goal)}</h3>
+        <span class="status ${escapeAttr(item.status)}">${statusLabel(item.status)}</span>
+      </div>
+      <div class="muted">${isRun
+        ? `${item.progress.completed}/${item.progress.total} 步 · 当前 ${escapeHtml(current ? current.name : "无")} · ${escapeHtml(agent)} · ${escapeHtml(item.worktree_mode)}`
+        : `${escapeHtml(item.id)} · ${escapeHtml(agent)} · ${escapeHtml(item.repo || "")}`}</div>
+    </div>
+    <div class="detail-body">${bodyContent}</div>
+    <div class="composer-hint">${escapeHtml(hint)}</div>
+    <form id="composer" class="composer">
+      <textarea id="composer-input" rows="2" placeholder="发送用户干预消息（自由文本不会放行审批）"></textarea>
+      <button type="submit" class="primary">发送</button>
+    </form>
+  `;
+  detail.dataset.viewKey = viewKey;
+  const composer = document.getElementById("composer-input");
+  composer.value = state.composerDraft;
+  restoreDetailScroll();
+  composer.oninput = () => {
+    state.composerDraft = composer.value;
+  };
+  composer.onfocus = () => {
+    state.composerFocused = true;
+  };
+  composer.onblur = () => {
+    state.composerFocused = document.activeElement === composer;
+  };
+  document.getElementById("composer").onsubmit = async (event) => {
+    event.preventDefault();
+    const text = composer.value.trim();
+    if (!text) {
+      return;
+    }
+    try {
+      clearError();
+      const payload = isRun ? { run_id: item.run_id, text } : { task_id: item.id, text };
+      await api("/api/messages", { method: "POST", body: JSON.stringify(payload) });
+      state.composerDraft = "";
+      state.composerCaret = null;
+      composer.value = "";
+      state.composerFocused = false;
+      await refresh();
+    } catch (err) {
+      showError(err);
+    }
+  };
+  bindStepActions(detail);
+  restoreAttemptViews(detail);
+  if (state.composerFocused) {
+    composer.focus();
+    const length = composer.value.length;
+    const caret = state.composerCaret || [length, length];
+    const start = Math.max(0, Math.min(caret[0], length));
+    const end = Math.max(start, Math.min(caret[1], length));
+    composer.setSelectionRange(start, end);
+  }
+}
+
+function composerHint(status) {
+  if (status === "awaiting-approval") {
+    return "等待确认：消息会立刻记录，但自由文本不自动当成同意或拒绝；请使用下方卡片做决定。";
+  }
+  if (status === "ready" || status === "claimed") {
+    return "当前步骤尚未领取：消息会记入对话，并在随后派发时追加进 prompt。";
+  }
+  if (status === "running") {
+    return "正在执行 CLI：消息先记录，当前尝试结束后若再次派发则并入下一次 prompt。";
+  }
+  return "运行已结束或步骤已终止：消息只记入对话；fork 请点击对应步骤的按钮。";
+}
+
+function renderMessage(msg) {
+  const label = { system: "核心", assistant: "角色", user: "用户" }[msg.role] || msg.role;
+  return `<div class="msg ${escapeAttr(msg.role)}"><div class="msg-meta">${escapeHtml(label)} · ${escapeHtml(msg.kind)}</div>${escapeHtml(msg.content)}</div>`;
+}
+
+function renderApprovalCard(approval) {
+  const note = approval.note
+    ? `<div class="muted">说明：${escapeHtml(approval.note)}</div>`
+    : "";
+  return `
+    <div class="approval-card">
+      <strong>等待确认</strong>
+      <div>${escapeHtml(approval.summary)}</div>
+      ${note}
+      <div class="muted">${escapeHtml(approval.approval_id)} · ${escapeHtml(approval.timing)} · ${escapeHtml(approval.action)}</div>
+      <div class="actions">
+        <button type="button" class="primary" data-approve="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">同意</button>
+        <button type="button" class="danger" data-reject="${escapeAttr(approval.approval_id)}" data-ver="${escapeAttr(approval.content_version)}">拒绝</button>
+      </div>
+    </div>
+  `;
+}
+
+function stepAttempts(step) {
+  const attempts = step.attempts || [];
+  if (!attempts.length && !step.error_message) {
+    return "";
+  }
+  const canFork = step.status === "completed";
+  const picks = attempts.map((item) => {
+    const selected = Number(state.selectedAttempts[step.id]) === Number(item.attempt) ? "primary" : "";
+    const pick = `<button type="button" class="attempt-pick ${selected}" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">第 ${escapeHtml(item.attempt)} 次 · ${escapeHtml(item.status)}</button>`;
+    const fork = canFork && item.output_commit
+      ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}" data-attempt="${escapeAttr(item.attempt)}">从这次 fork</button>`
+      : "";
+    return `<span class="attempt-item">${pick}${fork}</span>`;
+  }).join("");
+  const error = step.error_message
+    ? `<div class="error-line">失败原因: ${escapeHtml(step.error_type || "")} ${escapeHtml(step.error_message)}</div>`
+    : "";
+  const fallbackFork = !attempts.some((item) => item.output_commit)
+    && step.status === "completed" && step.output_commit
+    ? `<button type="button" class="fork-task" data-task="${escapeAttr(step.id)}">从这次提交 fork</button>`
+    : "";
+  return `<div class="attempts"><div class="attempt-picks">${picks}${fallbackFork}</div>${error}</div>`;
+}
+
+function bindStepActions(root) {
+  root.querySelectorAll("[data-approve], [data-reject]").forEach((btn) => {
+    btn.onclick = () => decide(
+      btn.dataset.approve || btn.dataset.reject,
+      btn.dataset.approve ? "approved" : "rejected",
+      btn.dataset.ver
+    );
   });
+  root.querySelectorAll(".attempt-pick").forEach((button) => {
+    button.onclick = async () => {
+      try {
+        clearError();
+        const taskId = button.dataset.task;
+        const attempt = Number(button.dataset.attempt);
+        state.selectedAttempts[taskId] = attempt;
+        const block = button.closest(".step-block") || document.getElementById("detail");
+        await showAttempt(taskId, attempt, block);
+        block.querySelectorAll(".attempt-pick").forEach((item) => {
+          item.classList.toggle("primary", Number(item.dataset.attempt) === attempt);
+        });
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
+  root.querySelectorAll(".fork-task").forEach((button) => {
+    button.onclick = async () => {
+      try {
+        clearError();
+        const taskId = button.dataset.task;
+        const attempt = Number(button.dataset.attempt || 0);
+        const forked = await api(`/api/tasks/${taskId}/fork`, {
+          method: "POST",
+          body: JSON.stringify(attempt ? { attempt } : {}),
+        });
+        state.selectedAttempts[forked.id] = forked.attempt;
+        await refresh();
+        select("task", forked.id);
+      } catch (err) {
+        showError(err);
+      }
+    };
+  });
+}
+
+async function showAttempt(taskId, attempt, host) {
+  const detail = await api(`/api/tasks/${taskId}/attempts/${attempt}`);
+  let box = host.querySelector(".attempt-view");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "attempt-view";
+    host.appendChild(box);
+  }
+  box.dataset.task = taskId;
+  box.dataset.attempt = String(attempt);
+  const texts = detail.artifact_texts || {};
+  const error = detail.error_message
+    ? `<div class="error-line">失败原因: ${escapeHtml(detail.error_type || "")} ${escapeHtml(detail.error_message)}</div>`
+    : "";
+  const commits = `<div class="muted">输入 ${escapeHtml(detail.input_commit || "无")} · 输出 ${escapeHtml(detail.output_commit || "无")} · ${escapeHtml(detail.status)}</div>`;
+  const blocks = ["prompt", "summary", "log", "diff"].map((key) =>
+    texts[key] ? `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>` : ""
+  ).join("");
+  box.innerHTML = `${error}${commits}${blocks}`;
+}
+
+async function restoreAttemptViews(root) {
+  const buttons = [...root.querySelectorAll(".attempt-pick")];
+  for (const button of buttons) {
+    const taskId = button.dataset.task;
+    const attempt = Number(button.dataset.attempt);
+    const block = button.closest(".step-block");
+    if (!block || block.querySelector(".attempt-view")) {
+      continue;
+    }
+    const latest = Number(buttons.filter((item) => item.dataset.task === taskId).at(-1).dataset.attempt);
+    if (Number(state.selectedAttempts[taskId] ?? latest) !== attempt) {
+      continue;
+    }
+    state.selectedAttempts[taskId] = attempt;
+    await showAttempt(taskId, attempt, block);
+  }
 }
 
 async function decide(approvalId, decision, contentVersion) {
@@ -211,220 +621,6 @@ async function decide(approvalId, decision, contentVersion) {
   }
 }
 
-function artifactBlock(task) {
-  const texts = task.artifact_texts || {};
-  const error = task.error_message
-    ? `<div class="muted">失败原因: ${escapeHtml(task.error_type || "")} ${escapeHtml(task.error_message)}</div>`
-    : "";
-  const commits = `<div class="muted">输入 ${escapeHtml(task.input_commit || "无")} · 输出 ${escapeHtml(task.output_commit || "无")}</div>`;
-  const blocks = ["prompt", "summary", "log", "diff"].map((key) => {
-    if (!texts[key]) {
-      return "";
-    }
-    return `<div class="muted">${escapeHtml(key)}</div><pre class="artifact">${escapeHtml(texts[key])}</pre>`;
-  }).join("");
-  return `${error}${commits}${historyBlock(task)}${blocks}`;
-}
-
-function historyBlock(task) {
-  const attempts = task.attempts || [];
-  const events = task.events || [];
-  if (!attempts.length && !events.length) {
-    return "";
-  }
-  const attemptButtons = attempts.map((item) => {
-    const selected = Number(state.selectedAttempts[task.id]) === Number(item.attempt) ? "primary" : "";
-    return `<button type="button" class="attempt-pick ${selected}" data-task="${escapeAttr(task.id)}" data-attempt="${escapeAttr(item.attempt)}">第 ${escapeHtml(item.attempt)} 次 · ${escapeHtml(item.status)}</button>`;
-  }).join("");
-  const timeline = events.map((item) => {
-    return `<div class="muted">${escapeHtml(item.kind)} · ${escapeHtml(item.detail || "")}</div>`;
-  }).join("");
-  const fork = task.status === "completed" && task.output_commit
-    ? `<button type="button" class="fork-task" data-task="${escapeAttr(task.id)}">从这次提交 fork</button>`
-    : "";
-  return `<div class="history">${attemptButtons}${timeline}${fork}</div>`;
-}
-
-function bindHistoryActions(root) {
-  root.querySelectorAll(".attempt-pick").forEach((button) => {
-    button.onclick = async () => {
-      try {
-        clearError();
-        const taskId = button.dataset.task;
-        const attempt = button.dataset.attempt;
-        state.selectedAttempts[taskId] = Number(attempt);
-        await showAttempt(taskId, Number(attempt), button.closest(".step") || document.getElementById("detail"));
-      } catch (err) {
-        showError(err);
-      }
-    };
-  });
-  root.querySelectorAll(".fork-task").forEach((button) => {
-    button.onclick = async () => {
-      try {
-        clearError();
-        const taskId = button.dataset.task;
-        const attempt = state.selectedAttempts[taskId];
-        const task = await api(`/api/tasks/${taskId}/fork`, {
-          method: "POST",
-          body: JSON.stringify(attempt ? { attempt } : {}),
-        });
-        await refresh();
-        await openTask(task.id);
-      } catch (err) {
-        showError(err);
-      }
-    };
-  });
-}
-
-async function openRun(runId, options) {
-  const preserveEdits = Boolean(options && options.preserveEdits);
-  if (preserveEdits && isEditingDetail() && state.currentRun && state.currentRun.run_id === runId) {
-    return;
-  }
-  const run = await api(`/api/runs/${runId}`);
-  state.currentRun = run;
-  state.currentTask = null;
-  state.detailDirty = false;
-  const detail = document.getElementById("detail");
-  detail.classList.remove("hidden");
-  const steps = (run.tasks && run.tasks.length ? run.tasks : run.steps).map((step, index) => {
-    const status = step.status || "draft";
-    const worker = step.worker;
-    const showAgent = ["claimed", "running"].includes(status);
-    return `
-      <div class="step">
-        <div>${index + 1}</div>
-        <div>
-          <strong>${escapeHtml(step.step_name || step.name)}</strong>
-          <div class="muted">${escapeHtml(step.goal || "")}</div>
-          <div class="muted">${showAgent ? "当前 Agent: " + escapeHtml(worker) : "指定 Agent: " + escapeHtml(worker)}</div>
-          ${step.id ? artifactBlock(step) : ""}
-        </div>
-        <div class="status ${escapeAttr(status)}">${statusLabel(status)}</div>
-      </div>
-    `;
-  }).join("");
-  const editable = run.status === "draft" || run.status === "running" || run.status === "awaiting-approval";
-  detail.innerHTML = `
-    <div class="row">
-      <h3>${escapeHtml(run.name)}</h3>
-      <span class="status ${escapeAttr(run.status)}">${statusLabel(run.status)}</span>
-    </div>
-    <div class="muted">revision ${escapeHtml(run.revision)} · ${escapeHtml(run.worktree_mode)} · ${escapeHtml(run.repo || "")}</div>
-    <div class="steps">${steps}</div>
-    ${editable ? `
-      <form id="edit-run" class="stack">
-        <input name="goal" value="${escapeAttr(run.goal || "")}" placeholder="本次目标">
-        <textarea name="steps" rows="12">${escapeHtml(JSON.stringify(run.tasks && run.tasks.length ? tasksToSteps(run.tasks) : run.steps, null, 2))}</textarea>
-        <div class="row">
-          <button type="submit">保存修改</button>
-          ${run.status === "draft" ? '<button type="button" id="start-run" class="primary">开始运行</button>' : ""}
-        </div>
-      </form>
-    ` : ""}
-    <pre>${escapeHtml(JSON.stringify(run.approvals || [], null, 2))}</pre>
-  `;
-  bindHistoryActions(detail);
-  await restoreAttemptViews(detail);
-  const form = document.getElementById("edit-run");
-  if (form) {
-    form.addEventListener("input", () => {
-      state.detailDirty = true;
-    });
-    form.onsubmit = async (event) => {
-      event.preventDefault();
-      try {
-        clearError();
-        const steps = JSON.parse(form.steps.value);
-        await api(`/api/runs/${run.run_id}`, {
-          method: "PUT",
-          body: JSON.stringify({
-            revision: run.revision,
-            goal: form.goal.value,
-            steps,
-          }),
-        });
-        state.detailDirty = false;
-        await refresh();
-      } catch (err) {
-        showError(err);
-      }
-    };
-  }
-  const start = document.getElementById("start-run");
-  if (start) {
-    start.onclick = async () => {
-      try {
-        clearError();
-        await api(`/api/runs/${run.run_id}/start`, {
-          method: "POST",
-          body: JSON.stringify({ revision: run.revision }),
-        });
-        state.detailDirty = false;
-        await refresh();
-      } catch (err) {
-        showError(err);
-      }
-    };
-  }
-}
-
-async function showAttempt(taskId, attempt, host) {
-  const detail = await api(`/api/tasks/${taskId}/attempts/${attempt}`);
-  const box = host.querySelector(".attempt-view") || document.createElement("div");
-  box.className = "attempt-view";
-  box.dataset.task = taskId;
-  box.dataset.attempt = String(attempt);
-  box.innerHTML = artifactBlock({
-    artifact_texts: detail.artifact_texts || {},
-    input_commit: detail.input_commit,
-    output_commit: detail.output_commit,
-    error_type: detail.error_type,
-    error_message: detail.error_message,
-    attempts: [],
-    events: [],
-  });
-  if (!host.querySelector(".attempt-view")) {
-    host.appendChild(box);
-  }
-}
-
-async function restoreAttemptViews(root) {
-  const buttons = [...root.querySelectorAll(".attempt-pick")];
-  for (const button of buttons) {
-    const taskId = button.dataset.task;
-    const attempt = Number(button.dataset.attempt);
-    if (Number(state.selectedAttempts[taskId]) !== attempt) {
-      continue;
-    }
-    await showAttempt(taskId, attempt, button.closest(".step") || document.getElementById("detail"));
-  }
-}
-
-async function openTask(taskId) {
-  const task = await api(`/api/tasks/${taskId}`);
-  state.currentTask = task;
-  state.currentRun = null;
-  state.detailDirty = false;
-  const detail = document.getElementById("detail");
-  detail.classList.remove("hidden");
-  const showAgent = ["claimed", "running"].includes(task.status);
-  detail.innerHTML = `
-    <div class="row">
-      <h3>${escapeHtml(task.goal)}</h3>
-      <span class="status ${escapeAttr(task.status)}">${statusLabel(task.status)}</span>
-    </div>
-    <div class="muted">${escapeHtml(task.id)} · ${showAgent ? "当前 Agent: " + escapeHtml(task.worker) : "指定 Agent: " + escapeHtml(task.worker)}</div>
-    <div class="muted">${escapeHtml(task.repo || "")}</div>
-    ${artifactBlock(task)}
-    <pre>${escapeHtml(JSON.stringify(task.approvals || [], null, 2))}</pre>
-  `;
-  bindHistoryActions(detail);
-  await restoreAttemptViews(detail);
-}
-
 function tasksToSteps(tasks) {
   return tasks.map((task) => ({
     key: task.step_key,
@@ -440,6 +636,30 @@ function tasksToSteps(tasks) {
     constraints: task.constraints,
     retry_policy: task.retry_policy,
   }));
+}
+
+function renderTemplates() {
+  const root = document.getElementById("templates");
+  const select = document.getElementById("template-select");
+  const selected = select.value;
+  root.innerHTML = "";
+  select.innerHTML = "";
+  for (const tpl of state.templates) {
+    root.appendChild(el(`
+      <div class="card">
+        <strong>${escapeHtml(tpl.name)}</strong>
+        <div class="muted">v${escapeHtml(tpl.version)} · ${escapeHtml(tpl.worktree_mode)} · ${tpl.steps.length} 步</div>
+        <div class="actions"><button type="button" data-edit="${escapeAttr(tpl.template_id)}">编辑</button></div>
+      </div>
+    `));
+    select.appendChild(el(`<option value="${escapeAttr(tpl.template_id)}">${escapeHtml(tpl.name)}</option>`));
+  }
+  if (selected && [...select.options].some((opt) => opt.value === selected)) {
+    select.value = selected;
+  }
+  root.querySelectorAll("[data-edit]").forEach((btn) => {
+    btn.onclick = () => editTemplate(btn.dataset.edit);
+  });
 }
 
 function editTemplate(templateId) {
@@ -463,7 +683,30 @@ function escapeAttr(value) {
   return escapeHtml(value).replaceAll('"', "&quot;");
 }
 
+function applyPreferences() {
+  const theme = localStorage.getItem("tloom-theme") || "dark";
+  const effective = theme === "system"
+    ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+    : theme;
+  document.body.classList.toggle("theme-light", effective === "light");
+  document.getElementById("theme-select").value = theme;
+  document.getElementById("lang-select").value = localStorage.getItem("tloom-lang") || "zh-CN";
+}
+
 document.getElementById("refresh").onclick = () => refresh();
+document.getElementById("open-settings").onclick = () => {
+  document.getElementById("settings").classList.remove("hidden");
+};
+document.getElementById("close-settings").onclick = () => {
+  document.getElementById("settings").classList.add("hidden");
+};
+document.getElementById("theme-select").onchange = (event) => {
+  localStorage.setItem("tloom-theme", event.target.value);
+  applyPreferences();
+};
+document.getElementById("lang-select").onchange = (event) => {
+  localStorage.setItem("tloom-lang", event.target.value);
+};
 document.getElementById("new-template").onclick = () => {
   const form = document.getElementById("template-form");
   form.classList.remove("hidden");
@@ -516,8 +759,9 @@ document.getElementById("draft-form").onsubmit = async (event) => {
         worktree_mode: form.worktree_mode.value || undefined,
       }),
     });
+    document.getElementById("settings").classList.add("hidden");
     await refresh();
-    await openRun(run.run_id, { preserveEdits: false });
+    select("run", run.run_id);
   } catch (err) {
     showError(err);
   }
@@ -532,12 +776,14 @@ document.getElementById("single-form").onsubmit = async (event) => {
       body: JSON.stringify({ text: form.text.value }),
     });
     form.text.value = "";
+    document.getElementById("settings").classList.add("hidden");
     await refresh();
-    await openTask(task.id);
+    select("task", task.id);
   } catch (err) {
     showError(err);
   }
 };
 
+applyPreferences();
 refresh();
 setInterval(refresh, 3000);

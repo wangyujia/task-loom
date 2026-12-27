@@ -18,6 +18,16 @@ from tloom.intelligence import propose_envelope
 CLIENT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "client"))
 
 
+def _int_query(query: dict[str, list[str]], key: str, default: int | None = None) -> int | None:
+    raw = (query.get(key) or [None])[0]
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise CoreError(f"参数 {key} 必须是整数")
+
+
 def make_handler(core: Core, feishu: FeishuConnector):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -67,6 +77,16 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     if status == "all":
                         status = None
                     return self._json(core.list_approvals(status))
+                if parsed.path == "/api/messages":
+                    query = parse_qs(parsed.query)
+                    return self._json(
+                        core.list_messages(
+                            run_id=(query.get("run_id") or [None])[0],
+                            task_id=(query.get("task_id") or [None])[0],
+                            after_id=_int_query(query, "after_id", 0) or 0,
+                            limit=_int_query(query, "limit"),
+                        )
+                    )
                 self._json({"error": "not found"}, 404)
             except CoreError as exc:
                 self._json({"error": exc.message, "code": exc.code}, exc.status)
@@ -96,6 +116,8 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     body.setdefault("actor", "local-user")
                     body.setdefault("source", "client")
                     return self._json(core.decide_approval(approval_id, body))
+                if parsed.path == "/api/messages":
+                    return self._json(core.send_message(body), 201)
                 if parsed.path == "/api/inbound/feishu":
                     return self._json(feishu.handle_event(body, source="feishu"))
                 if parsed.path == "/api/inbound/hermes":

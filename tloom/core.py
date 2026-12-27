@@ -32,6 +32,19 @@ TERMINAL = {"completed", "failed", "timeout", "cancelled"}
 ACTIVE_LEASE = {"claimed", "running"}
 WORKERS_DEFAULT = {"grok", "agy", "codebuddy", "hermes", "mock"}
 
+STATUS_SENTENCES = {
+    "claim": "已领取步骤「{step}」",
+    "dispatch": "已派发步骤「{step}」第 {attempt} 次尝试，Agent：{worker}",
+    "awaiting-approval": "等待确认：{detail}",
+    "approval-approved": "确认通过：{detail}",
+    "approval-rejected": "确认被拒绝：{detail}",
+    "retry": "步骤「{step}」重试：{detail}",
+    "fail": "步骤「{step}」失败：{detail}",
+    "timeout": "步骤「{step}」超时：{detail}",
+    "complete": "步骤「{step}」已完成",
+    "fork": "{detail}",
+}
+
 SOFTWARE_DEV_STEPS = [
     {
         "key": "analyze",
@@ -449,6 +462,7 @@ class Core:
                         """,
                         (count, ts, row["id"]),
                     )
+                    self._settle_pending_messages(conn, row["id"])
                     self._cascade(conn, row["id"])
                 else:
                     conn.execute(
@@ -587,6 +601,7 @@ class Core:
             )
             task = self._require_task(conn, task_id)
             artifacts = self._finalize_attempt_files(task, result)
+            self._record_role_reply(conn, task, artifacts)
             if status == "timeout":
                 error = result.get("error") or {}
                 self._fail_or_retry(conn, task, "timeout", "timeout", error.get("message") or "执行超时")
@@ -726,6 +741,10 @@ class Core:
                 task,
                 "approval",
                 f"{row['timing']} {row['action']} {decision}",
+                message_kind="approval-approved" if decision == "approved" else "approval-rejected",
+                message_text=STATUS_SENTENCES[
+                    "approval-approved" if decision == "approved" else "approval-rejected"
+                ].format(detail=row["summary"]),
             )
             if decision == "rejected":
                 conn.execute(
@@ -736,6 +755,7 @@ class Core:
                     """,
                     (f"确认被拒绝: {row['action']}", ts, task["id"]),
                 )
+                self._settle_pending_messages(conn, task["id"])
                 self._cascade(conn, task["id"])
             else:
                 if row["timing"] in {"before", "during"}:
@@ -1101,6 +1121,8 @@ class Core:
             """,
             (ts, task["id"]),
         )
+        self._settle_pending_messages(conn, task["id"])
+        self._add_event(conn, task, "complete", "步骤已完成")
         self._publish_outputs(conn, task["id"])
         if task["parent"]:
             self._refresh_run(conn, task["parent"])
@@ -1143,7 +1165,15 @@ class Core:
             error_type=error_type,
             error_message=message,
         )
-        if retrying:
+        if terminal_status == "timeout":
+            self._add_event(
+                conn,
+                task,
+                "retry" if retrying else "timeout",
+                message,
+                message_kind="timeout",
+            )
+        elif retrying:
             self._add_event(conn, task, "retry", message)
         else:
             self._add_event(conn, task, "fail", message)
@@ -1164,6 +1194,7 @@ class Core:
                 """,
                 (terminal_status, error_type, message, ts, task["id"]),
             )
+            self._settle_pending_messages(conn, task["id"])
             self._cascade(conn, task["id"])
         if task["parent"]:
             self._refresh_run(conn, task["parent"])
@@ -1181,14 +1212,17 @@ class Core:
             for row in rows:
                 depends = loads(row["depends_on"], [])
                 if current in depends:
+                    reason = f"前置 {current} 不再完成"
                     conn.execute(
                         """
                         UPDATE tasks SET status='failed', error_type='dependency-failed',
                           error_message=?, leased_until=NULL, updated_at=?
                         WHERE id=? AND status='ready'
                         """,
-                        (f"前置 {current} 不再完成", ts, row["id"]),
+                        (reason, ts, row["id"]),
                     )
+                    self._settle_pending_messages(conn, row["id"])
+                    self._add_event(conn, row, "fail", reason)
                     pending.append(row["id"])
                     if row["parent"]:
                         self._refresh_run(conn, row["parent"])
@@ -1232,6 +1266,7 @@ class Core:
             """,
             (ts, task["id"]),
         )
+        self._add_event(conn, task, "awaiting-approval", summary)
         payload = {
             "type": "approval",
             "approval_id": approval_id,
@@ -1606,7 +1641,26 @@ class Core:
         attempt = int(task.get("attempt") or 0)
         directory = attempt_dir(self.cfg, task, attempt)
         paths = attempt_paths(directory)
-        write_text(paths["prompt"], build_prompt(envelope, None))
+        pending = conn.execute(
+            """
+            SELECT id, content FROM messages
+            WHERE task_id = ? AND role = 'user' AND effect = 'pending'
+            ORDER BY id
+            """,
+            (task["id"],),
+        ).fetchall()
+        extra = [f"用户干预消息：{row['content']}" for row in pending]
+        envelope["extra_prompt"] = extra
+        instruction = build_prompt(envelope, None, extra=extra)
+        write_text(paths["prompt"], instruction)
+        if pending:
+            conn.execute(
+                """
+                UPDATE messages SET effect = 'injected', injected_in_attempt = ?
+                WHERE task_id = ? AND role = 'user' AND effect = 'pending'
+                """,
+                (attempt, task["id"]),
+            )
         artifacts = {
             "prompt": paths["prompt"],
             "log": paths["log"],
@@ -1639,6 +1693,16 @@ class Core:
         task["artifacts"] = artifacts
         envelope["artifacts"] = artifacts
         self._add_event(conn, task, "dispatch", f"开始第 {attempt} 次尝试")
+        self._add_message(
+            conn,
+            role="assistant",
+            kind="dispatch",
+            content=instruction,
+            run_id=task.get("parent"),
+            task_id=task["id"],
+            attempt=attempt,
+            effect="record-only",
+        )
 
     def _finalize_attempt_files(self, task: sqlite3.Row, result: dict[str, Any]) -> dict[str, Any]:
         attempt = int(task["attempt"] or 0)
@@ -1668,6 +1732,32 @@ class Core:
         }
         result["artifacts"] = artifacts
         return artifacts
+
+    def _record_role_reply(
+        self,
+        conn: sqlite3.Connection,
+        task: sqlite3.Row,
+        artifacts: dict[str, Any] | None,
+    ) -> None:
+        texts = read_texts(artifacts or {})
+        labels = (("summary", "摘要"), ("log", "日志"), ("diff", "差异"))
+        sections = [
+            f"【{label}】\n{texts[key].strip()}"
+            for key, label in labels
+            if texts.get(key, "").strip()
+        ]
+        if not sections:
+            return
+        self._add_message(
+            conn,
+            role="assistant",
+            kind="reply",
+            content="\n\n".join(sections),
+            run_id=task["parent"],
+            task_id=task["id"],
+            attempt=int(task["attempt"] or 0),
+            effect="record-only",
+        )
 
     def _record_attempt_output(
         self,
@@ -1808,18 +1898,184 @@ class Core:
         task: sqlite3.Row | dict[str, Any],
         kind: str,
         detail: str,
+        message_kind: str | None = None,
+        message_text: str | None = None,
     ) -> None:
+        keys = task.keys()
+        run_id = task["parent"] if "parent" in keys else None
+        task_id = task["id"] if "id" in keys else None
+        attempt = int(task["attempt"] or 0) if "attempt" in keys else 0
+        ts = now()
         conn.execute(
             """
             INSERT INTO events(task_id, run_id, attempt, kind, detail, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (
-                task["id"],
-                task["parent"],
-                int(task["attempt"] or 0) if "attempt" in task.keys() else 0,
-                kind,
-                detail,
-                now(),
-            ),
+            (task_id, run_id, attempt, kind, detail, ts),
         )
+        sentence_kind = message_kind or kind
+        template = STATUS_SENTENCES.get(sentence_kind)
+        if template is None and message_text is None:
+            return
+        step = (task["step_name"] if "step_name" in keys else None) or task_id or ""
+        worker = task["worker"] if "worker" in keys else ""
+        content = message_text or template.format(
+            step=step,
+            attempt=attempt,
+            worker=worker,
+            detail=detail or "",
+        )
+        self._add_message(
+            conn,
+            role="system",
+            kind=sentence_kind,
+            content=content,
+            run_id=run_id,
+            task_id=task_id,
+            attempt=attempt,
+            effect="record-only",
+            created_at=ts,
+        )
+
+    def _add_message(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        role: str,
+        kind: str,
+        content: str,
+        run_id: str | None = None,
+        task_id: str | None = None,
+        attempt: int = 0,
+        effect: str = "record-only",
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        ts = created_at or now()
+        cursor = conn.execute(
+            """
+            INSERT INTO messages(run_id, task_id, attempt, role, kind, content, effect, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (run_id, task_id, int(attempt or 0), role, kind, content, effect, ts),
+        )
+        return {
+            "id": int(cursor.lastrowid),
+            "run_id": run_id,
+            "task_id": task_id,
+            "attempt": int(attempt or 0),
+            "role": role,
+            "kind": kind,
+            "content": content,
+            "effect": effect,
+            "injected_in_attempt": None,
+            "created_at": ts,
+        }
+
+    def _settle_pending_messages(self, conn: sqlite3.Connection, task_id: str) -> None:
+        conn.execute(
+            """
+            UPDATE messages SET effect = 'record-only'
+            WHERE task_id = ? AND role = 'user' AND effect = 'pending'
+            """,
+            (task_id,),
+        )
+
+    def list_messages(
+        self,
+        run_id: str | None = None,
+        task_id: str | None = None,
+        after_id: int = 0,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if run_id:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if not clauses:
+            raise CoreError("需要 run_id 或 task_id")
+        after_id = int(after_id or 0)
+        if after_id < 0:
+            raise CoreError("after_id 不能为负数")
+        clauses.append("id > ?")
+        params.append(after_id)
+        sql = "SELECT * FROM messages WHERE " + " AND ".join(clauses) + " ORDER BY id"
+        if limit is not None:
+            limit = int(limit)
+            if limit <= 0:
+                raise CoreError("limit 必须是正整数")
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [dict(row) for row in self.db.query(sql, params)]
+
+    def send_message(self, payload: dict[str, Any]) -> dict[str, Any]:
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            raise CoreError("消息内容不能为空")
+        run_id = payload.get("run_id")
+        task_id = payload.get("task_id")
+        if not run_id and not task_id:
+            raise CoreError("需要 run_id 或 task_id")
+        actor = str(payload.get("actor") or "local-user").strip() or "local-user"
+
+        def write(conn: sqlite3.Connection) -> dict[str, Any]:
+            target: sqlite3.Row | None = None
+            effective_run: str | None = None
+            if run_id:
+                run = self._require_run(conn, str(run_id))
+                if run["status"] == "draft":
+                    raise CoreError("草稿阶段不允许发送干预消息，请保存草稿", status=400)
+                effective_run = run["run_id"]
+                steps = conn.execute(
+                    "SELECT * FROM tasks WHERE parent = ? ORDER BY step_index",
+                    (run["run_id"],),
+                ).fetchall()
+                target = next((row for row in steps if row["status"] != "completed"), None)
+            else:
+                target = self._require_task(conn, str(task_id))
+                effective_run = target["parent"]
+            if target is None:
+                effect = "record-only"
+                bound_task: str | None = None
+                attempt = 0
+            else:
+                status = target["status"]
+                if status in {"ready", "claimed", "running"}:
+                    effect = "pending"
+                else:
+                    effect = "record-only"
+                bound_task = target["id"]
+                attempt = int(target["attempt"] or 0)
+            message = self._add_message(
+                conn,
+                role="user",
+                kind="user",
+                content=text,
+                run_id=effective_run,
+                task_id=bound_task,
+                attempt=attempt,
+                effect=effect,
+            )
+            message["actor"] = actor
+            message["approval_id"] = None
+            if target is not None and target["status"] == "awaiting-approval":
+                pending = conn.execute(
+                    """
+                    SELECT approval_id FROM approvals
+                    WHERE task_id = ? AND status = 'pending'
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (target["id"],),
+                ).fetchone()
+                if pending:
+                    conn.execute(
+                        "UPDATE approvals SET note = ?, note_message_id = ? WHERE approval_id = ?",
+                        (text, message["id"], pending["approval_id"]),
+                    )
+                    message["approval_id"] = pending["approval_id"]
+            return message
+
+        return self.db.immediate(write)

@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS approvals (
   decided_by TEXT,
   decided_source TEXT,
   decided_at REAL,
+  note TEXT,
+  note_message_id INTEGER,
   created_at REAL NOT NULL
 );
 
@@ -139,11 +141,26 @@ CREATE TABLE IF NOT EXISTS events (
   created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT,
+  task_id TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  role TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  effect TEXT NOT NULL DEFAULT 'pending',
+  injected_in_attempt INTEGER,
+  created_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
 """
 
 
@@ -203,8 +220,34 @@ class Database:
               detail TEXT,
               created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id TEXT,
+              task_id TEXT,
+              attempt INTEGER NOT NULL DEFAULT 0,
+              role TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              content TEXT NOT NULL,
+              effect TEXT NOT NULL DEFAULT 'pending',
+              injected_in_attempt INTEGER,
+              created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_run ON messages(run_id, id);
+            CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
             """
         )
+        msg_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(messages)")}
+        if "effect" not in msg_columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN effect TEXT NOT NULL DEFAULT 'pending'")
+        if "injected_in_attempt" not in msg_columns:
+            self._conn.execute("ALTER TABLE messages ADD COLUMN injected_in_attempt INTEGER")
+        approval_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(approvals)")}
+        if approval_columns:
+            if "note" not in approval_columns:
+                self._conn.execute("ALTER TABLE approvals ADD COLUMN note TEXT")
+            if "note_message_id" not in approval_columns:
+                self._conn.execute("ALTER TABLE approvals ADD COLUMN note_message_id INTEGER")
+
 
     def close(self) -> None:
         with self._lock:
