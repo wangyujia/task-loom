@@ -32,6 +32,8 @@ DEFAULTS: dict[str, Any] = {
     "approval_ttl_seconds": 86400,
     "allowed_workers": ["grok", "agy", "codebuddy", "hermes", "mock"],
     "adapter_mode": "auto",
+    "simulate_cli": False,
+    "during_enabled_workers": [],
     "default_repo": r"C:\code\task-loom",
     "default_base_ref": "HEAD",
     "allowed_actors": [],
@@ -78,6 +80,9 @@ def load_config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     env_mode = os.environ.get("TLOOM_ADAPTER_MODE") or os.environ.get("TASK_LOOM_ADAPTER_MODE")
     if env_mode:
         cfg["adapter_mode"] = env_mode
+    env_sim = os.environ.get("TLOOM_SIMULATE_CLI")
+    if env_sim:
+        cfg["simulate_cli"] = env_sim.strip().lower() in {"1", "true", "yes", "on"}
     if overrides:
         _merge(cfg, overrides)
     if is_forbidden_db_path(cfg["db_path"]) or is_forbidden_db_path(cfg["lock_path"]):

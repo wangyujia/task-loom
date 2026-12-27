@@ -176,6 +176,7 @@ class HistoryAndForkTest(unittest.TestCase):
         self.assertEqual(failed["attempts"][0]["status"], "failed")
 
     def test_during_approval_keeps_attempt_open(self) -> None:
+        self.cfg["during_enabled_workers"] = ["mock"]
         task = self.core.submit_single({"goal": "during", "worker": "mock", "repo": self.repo})
         self.core.claim_one()
         self.core.prepare_dispatch(task["id"])

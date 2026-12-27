@@ -609,12 +609,35 @@ class Core:
                 self._sync_attempt_status(conn, task_id)
                 return
             if status == "awaiting-approval":
+                worker = str(task["worker"] or "")
+                if worker not in (self.cfg.get("during_enabled_workers") or []):
+                    self._fail_or_retry(
+                        conn,
+                        task,
+                        "failed",
+                        "permission-denied",
+                        f"执行中确认未对 {worker} 开启（D2）",
+                    )
+                    self._sync_attempt_status(conn, task_id)
+                    return
                 request = result.get("approval_request") or {}
+                action = str(request.get("action") or "permission")
+                constraints = loads(task["constraints_json"], {})
+                if action == "push" and str(constraints.get("push") or "forbidden") == "forbidden":
+                    self._fail_or_retry(
+                        conn,
+                        task,
+                        "failed",
+                        "permission-denied",
+                        "push 约束为 forbidden，不能申请执行中确认",
+                    )
+                    self._sync_attempt_status(conn, task_id)
+                    return
                 self._await_approval(
                     conn,
                     task,
                     timing="during",
-                    action=str(request.get("action") or "permission"),
+                    action=action,
                     summary=str(request.get("summary") or "执行中需要确认"),
                     content=str(request.get("content_version") or content_version(request)),
                 )
@@ -1409,7 +1432,21 @@ class Core:
         ).fetchone()
         if not row:
             return None
-        return {"approval_id": row["approval_id"], "action": row["action"], "summary": row["summary"]}
+        result = task.get("result") if isinstance(task, dict) else None
+        progress = ""
+        if isinstance(result, dict):
+            progress = str(result.get("progress") or "")
+            if not progress and isinstance(result.get("approval_request"), dict):
+                progress = str(result["approval_request"].get("progress") or "")
+        return {
+            "approval_id": row["approval_id"],
+            "action": row["action"],
+            "summary": row["summary"],
+            "content_version": row["content_version"],
+            "decided_by": row["decided_by"],
+            "decided_at": row["decided_at"],
+            "progress": progress[:500],
+        }
 
     def _deps_completed(self, conn: sqlite3.Connection, depends: list[str]) -> bool:
         for dep in depends:

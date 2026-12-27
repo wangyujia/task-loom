@@ -150,6 +150,8 @@ def _public_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
         "worktrees_root": cfg.get("worktrees_root"),
         "artifacts_dir": cfg.get("artifacts_dir"),
         "adapter_mode": cfg.get("adapter_mode"),
+        "simulate_cli": cfg.get("simulate_cli"),
+        "during_enabled_workers": cfg.get("during_enabled_workers") or [],
         "repo_root": ROOT,
     }
 

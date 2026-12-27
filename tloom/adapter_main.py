@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -88,15 +89,19 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             workdir = _repo_workdir(envelope["repo"])
         prompt = build_prompt(envelope, worktree, extra=envelope.get("extra_prompt"))
         write_text(paths["prompt"], prompt)
-        if envelope.get("resume"):
-            result = _resume_gated_action(envelope, worktree, artifacts_dir)
-            _write_meta(paths["meta"], envelope, worktree, result)
-            return result
+        resume = envelope.get("resume") or {}
+        if resume:
+            denial = _resume_denial(worker, resume, cfg)
+            if denial:
+                result = _fail("permission-denied", denial, artifacts_dir)
+                _write_meta(paths["meta"], envelope, worktree, result)
+                return result
         if worker == "mock":
-            output = _run_mock(envelope, worktree, prompt)
+            raw_stdout = _run_mock(envelope, worktree, prompt)
+            raw_stderr = ""
             exit_code = 0
         else:
-            cli = _find_cli(worker)
+            cli = "sim" if cfg.get("simulate_cli") else _find_cli(worker)
             if not cli:
                 result = _fail("cli-unavailable", f"{worker} CLI 未安装或不在 PATH", artifacts_dir)
                 _write_meta(paths["meta"], envelope, worktree, result)
@@ -115,8 +120,33 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
                 }
                 _write_meta(paths["meta"], envelope, worktree, result)
                 return result
-            exit_code, output = invoked["returncode"], invoked["output"]
-        _write(log_path, output)
+            exit_code = invoked["returncode"]
+            raw_stdout = invoked.get("stdout") or ""
+            raw_stderr = invoked.get("stderr") or ""
+        combined = raw_stdout + raw_stderr
+        _write(log_path, combined)
+        meta = _extract_cli_json(raw_stdout) or _extract_cli_json(raw_stderr)
+        summary_text = _cli_text(meta) or combined.strip()
+        approval = _approval_request(meta)
+        if approval and exit_code == 0:
+            _write(summary_path, (summary_text or "等待确认")[-4000:])
+            result = {
+                "status": "awaiting-approval",
+                "exit_code": exit_code,
+                "artifacts": {
+                    "diff": diff_path,
+                    "summary": summary_path,
+                    "log": log_path,
+                    "prompt": paths["prompt"],
+                },
+                "output_commit": envelope.get("input_commit"),
+                "approval_request": approval,
+                "progress": _meta_progress(meta),
+                "acceptance_evidence": [],
+                "error": None,
+            }
+            _write_meta(paths["meta"], envelope, worktree, result)
+            return result
         output_commit = envelope.get("input_commit")
         diff_text = ""
         if worktree:
@@ -133,14 +163,20 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             _write_meta(paths["meta"], envelope, worktree, result)
             return result
         _write(diff_path, diff_text)
-        _write(summary_path, output[-4000:] if output else envelope.get("goal") or "")
-        status = "success" if exit_code == 0 else "failed"
-        if status == "success" and code_step and envelope.get("repo") and not output_commit:
+        failed = exit_code != 0 or _meta_failed(meta)
+        if failed:
+            error_type, error_message = _classify_cli_failure(combined, meta, exit_code)
+            summary_text = summary_text or combined or f"exit {exit_code}"
+        else:
+            error_type, error_message = None, None
+            summary_text = summary_text or envelope.get("goal") or ""
+        _write(summary_path, summary_text[-4000:])
+        if not failed and code_step and envelope.get("repo") and not output_commit:
             result = _fail("worktree-conflict", "缺少 output_commit，停止交接", artifacts_dir)
             _write_meta(paths["meta"], envelope, worktree, result)
             return result
         result = {
-            "status": status,
+            "status": "failed" if failed else "success",
             "exit_code": exit_code,
             "artifacts": {
                 "diff": diff_path,
@@ -152,8 +188,11 @@ def run_worker(worker: str, envelope: dict[str, Any], cfg: dict[str, Any]) -> di
             "approval_request": None,
             "acceptance_evidence": [],
             "error": None
-            if status == "success"
-            else {"type": "agent-error", "message": output[-2000:] or f"exit {exit_code}"},
+            if not failed
+            else {
+                "type": error_type or "agent-error",
+                "message": (error_message or summary_text or f"exit {exit_code}")[-2000:],
+            },
         }
         _write_meta(paths["meta"], envelope, worktree, result)
         return result
@@ -221,6 +260,18 @@ def build_prompt(
         lines.append(f"请遵守 {agents} 中的约定。")
     for item in extra or []:
         lines.append(item)
+    resume = envelope.get("resume") or {}
+    if resume:
+        lines.append("续跑上下文:")
+        lines.append(
+            f"- 已批准确认: {resume.get('approval_id') or ''}（内容版本 {resume.get('content_version') or ''}）"
+        )
+        lines.append(f"- 已批准动作: {resume.get('action') or ''}")
+        if resume.get("summary"):
+            lines.append(f"- 批准说明: {resume.get('summary')}")
+        if resume.get("progress"):
+            lines.append(f"- 上次进度: {resume.get('progress')}")
+        lines.append("- 要求幂等：此前已完成的动作不要重复执行；只从已批准动作继续，不重放整步。")
     lines.append("完成后给出简要结论。")
     return "\n".join(lines)
 
@@ -245,32 +296,50 @@ def _invoke_cli(
     timeout = int((envelope.get("constraints") or {}).get("timeout_minutes") or 20) * 60
     cwd_win = workdir["win"] if workdir else None
     cwd_wsl = workdir["wsl"] if workdir else None
+    simulate = bool(cfg.get("simulate_cli"))
     if worker == "hermes":
         cmd = [cli, "chat", "--oneshot", "-Q", "--query-file", "-"]
         if cwd_wsl:
             cmd.extend(["--in", cwd_wsl])
+        if simulate:
+            cmd = [sys.executable, _sim_script(), "hermes", *cmd[1:]]
         proc = run_with_timeout(cmd, timeout=timeout, cwd=cwd_wsl, input_text=prompt)
-        return {
-            "timed_out": proc["timed_out"],
-            "returncode": proc["returncode"],
-            "output": (proc["stdout"] or "") + (proc["stderr"] or ""),
-        }
+        return _invocation_result(proc)
 
     prompt_wsl, prompt_win = _prompt_paths(cfg, envelope)
     _write(prompt_wsl, prompt)
     try:
         args = _cli_args(worker, prompt, envelope, prompt_win, cwd_win)
-        proc = _run_windows_cli(cli, args, cwd_win, cwd_wsl, timeout, cfg, envelope)
+        if simulate:
+            proc = run_with_timeout(
+                [sys.executable, _sim_script(), worker, *args],
+                timeout=timeout,
+                cwd=cwd_wsl,
+            )
+        else:
+            proc = _run_windows_cli(cli, args, cwd_win, cwd_wsl, timeout, cfg, envelope)
     finally:
         try:
             os.remove(prompt_wsl)
         except OSError:
             pass
+    return _invocation_result(proc)
+
+
+def _invocation_result(proc: dict[str, Any]) -> dict[str, Any]:
+    stdout = proc.get("stdout") or ""
+    stderr = proc.get("stderr") or ""
     return {
-        "timed_out": proc["timed_out"],
-        "returncode": proc["returncode"],
-        "output": (proc["stdout"] or "") + (proc["stderr"] or ""),
+        "timed_out": bool(proc.get("timed_out")),
+        "returncode": proc.get("returncode"),
+        "stdout": stdout,
+        "stderr": stderr,
+        "output": stdout + stderr,
     }
+
+
+def _sim_script() -> str:
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "adapters", "sim_cli.py"))
 
 
 def _cli_args(
@@ -357,6 +426,18 @@ def _run_windows_cli(
             pass
 
 
+def _resume_denial(worker: str, resume: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    action = str((resume or {}).get("action") or "")
+    if action == "push":
+        return "第一版禁止自动 push；确认方案不代表授权 push"
+    if not action:
+        return "续跑缺少已批准动作，已停止且不重放整步"
+    enabled = cfg.get("during_enabled_workers") or []
+    if worker not in enabled:
+        return "第一版不能在 CLI 中途安全恢复该动作，已停止且不重放整步"
+    return None
+
+
 def _resume_gated_action(
     envelope: dict[str, Any],
     worktree: dict[str, str] | None,
@@ -374,6 +455,145 @@ def _resume_gated_action(
         "第一版不能在 CLI 中途安全恢复该动作，已停止且不重放整步",
         artifacts_dir,
     )
+
+
+AUTH_PATTERN = re.compile(
+    r"not logged in|not authenticated|unauthori[sz]ed|authentication|invalid api key|"
+    r"login required|\b401\b|auth-failed|未登录|登录失败|认证失败|鉴权",
+    re.IGNORECASE,
+)
+PERMISSION_PATTERN = re.compile(
+    r"permission denied|not allowed|disallowed|denied by|permission-denied|"
+    r"\bforbidden\b|权限不足|拒绝访问|不允许",
+    re.IGNORECASE,
+)
+KNOWN_ERROR_TYPES = {
+    "cli-unavailable",
+    "auth-failed",
+    "permission-denied",
+    "timeout",
+    "worktree-conflict",
+    "agent-error",
+    "check-failed",
+    "dependency-failed",
+}
+
+
+def _extract_cli_json(text: str) -> dict[str, Any] | None:
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        for item in reversed(data):
+            if isinstance(item, dict):
+                return item
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(item, dict):
+            return item
+    return None
+
+
+def _cli_text(meta: dict[str, Any] | None) -> str:
+    if not isinstance(meta, dict):
+        return ""
+    for key in ("result", "text", "output", "final", "message", "content"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, list):
+            parts = []
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    parts.append(item.strip())
+                elif isinstance(item, dict):
+                    for subkey in ("text", "content", "result"):
+                        sub = item.get(subkey)
+                        if isinstance(sub, str) and sub.strip():
+                            parts.append(sub.strip())
+                            break
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+
+def _approval_request(meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(meta, dict):
+        return None
+    raw = meta.get("approval_request")
+    if not isinstance(raw, dict):
+        return None
+    action = str(raw.get("action") or "").strip()
+    if not action:
+        return None
+    request = {
+        "action": action,
+        "summary": str(raw.get("summary") or "").strip() or f"请求执行 {action}",
+    }
+    if raw.get("content_version"):
+        request["content_version"] = str(raw["content_version"])
+    return request
+
+
+def _meta_progress(meta: dict[str, Any] | None) -> str:
+    if not isinstance(meta, dict):
+        return ""
+    progress = meta.get("progress")
+    if not progress and isinstance(meta.get("approval_request"), dict):
+        progress = meta["approval_request"].get("progress")
+    return str(progress or "").strip()
+
+
+def _meta_failed(meta: dict[str, Any] | None) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("is_error") is True:
+        return True
+    if meta.get("error"):
+        return True
+    subtype = str(meta.get("subtype") or "").lower()
+    return subtype in {"error", "failed", "failure"}
+
+
+def _classify_cli_failure(
+    combined: str,
+    meta: dict[str, Any] | None,
+    exit_code: int | None,
+) -> tuple[str, str]:
+    text = combined or ""
+    explicit = ""
+    message = ""
+    scan = ""
+    if isinstance(meta, dict):
+        error = meta.get("error")
+        if isinstance(error, dict):
+            explicit = str(error.get("type") or error.get("code") or "")
+            message = str(error.get("message") or "")
+        elif isinstance(error, str):
+            message = error
+        if not explicit:
+            explicit = str(meta.get("error_type") or "")
+        scan = "\n".join(part for part in (message, _cli_text(meta)) if part)
+    probe = scan or text
+    if explicit in KNOWN_ERROR_TYPES:
+        return explicit, message or probe or f"exit {exit_code}"
+    if AUTH_PATTERN.search(probe):
+        return "auth-failed", message or probe[-2000:] or "认证失败"
+    if PERMISSION_PATTERN.search(probe):
+        return "permission-denied", message or probe[-2000:] or "权限被拒绝"
+    return "agent-error", message or text.strip() or f"exit {exit_code}"
 
 
 def _find_cli(worker: str) -> str | None:

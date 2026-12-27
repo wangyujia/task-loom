@@ -11,19 +11,19 @@ from tloom.db import Database
 from tloom.scheduler import Scheduler
 
 
-def make_env(adapter_mode: str = "mock") -> tuple[Core, dict[str, Any], str]:
+def make_env(adapter_mode: str = "mock", **overrides: Any) -> tuple[Core, dict[str, Any], str]:
     root = tempfile.mkdtemp(prefix="tloom-test-", dir="/tmp")
-    cfg = load_config(
-        {
-            "db_path": os.path.join(root, "tasks.db"),
-            "lock_path": os.path.join(root, "scheduler.lock"),
-            "artifacts_dir": os.path.join(root, "artifacts"),
-            "worktrees_root": os.path.join(root, "worktrees"),
-            "adapter_mode": adapter_mode,
-            "listen_port": 0,
-            "default_repo": "",
-        }
-    )
+    settings: dict[str, Any] = {
+        "db_path": os.path.join(root, "tasks.db"),
+        "lock_path": os.path.join(root, "scheduler.lock"),
+        "artifacts_dir": os.path.join(root, "artifacts"),
+        "worktrees_root": os.path.join(root, "worktrees"),
+        "adapter_mode": adapter_mode,
+        "listen_port": 0,
+        "default_repo": "",
+    }
+    settings.update(overrides)
+    cfg = load_config(settings)
     db = Database(cfg["db_path"])
     core = Core(db, cfg)
     return core, cfg, root
