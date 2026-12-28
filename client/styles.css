@@ -199,6 +199,7 @@ pre { white-space: pre-wrap; color: var(--muted); margin: 4px 0; }
   justify-content: center;
   z-index: 20;
 }
+.modal.hidden { display: none; }
 .modal-sheet { width: min(900px, 94vw); max-height: 88vh; overflow-y: auto; }
 .settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 @media (max-width: 900px) {

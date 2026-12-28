@@ -225,18 +225,54 @@ def build_prompt(
     for item in envelope.get("acceptance") or []:
         lines.append(f"- {item}")
     lines.append("上游产物路径:")
+    context = envelope.get("context") or {}
+    context_upstream = context.get("upstream") or {}
     upstream = False
     for inp in envelope.get("inputs") or []:
         upstream_artifacts = inp.get("artifacts") or {}
+        inp_attempt = int(inp.get("attempt") or 1)
+        upstream_context = (
+            context_upstream.get(f"{inp.get('task_id')}:{inp_attempt}")
+            or context_upstream.get(str(inp.get("task_id")))
+            or {}
+        )
+        context_files = upstream_context.get("files") or {}
         summary = f"- 任务 {inp.get('task_id')} 输出提交 {inp.get('output_commit') or ''}"
+        if upstream_context.get("attempt"):
+            summary += f"（第 {upstream_context['attempt']} 次尝试）"
         lines.append(summary)
         for key in ("summary", "log", "diff", "prompt"):
-            path = upstream_artifacts.get(key)
+            path = context_files.get(key) or upstream_artifacts.get(key)
             if path:
                 lines.append(f"  {key}: {path}")
                 upstream = True
     if not upstream:
         lines.append("- 无")
+    if context:
+        lines.append("共享上下文:")
+        if context.get("brief"):
+            lines.append(f"- 运行简报: {context['brief']}")
+        if context.get("task"):
+            lines.append(f"- 当前任务说明: {context['task']}")
+        if context.get("reports"):
+            lines.append(f"- 步骤报告目录: {context['reports']}")
+        if context.get("artifacts"):
+            lines.append(f"- 产物副本目录: {context['artifacts']}")
+        wrapper = context.get("wrapper")
+        if wrapper:
+            if context.get("run_id"):
+                scope_flag = f"--run {context['run_id']}"
+            elif context.get("task_id"):
+                scope_flag = f"--task {context['task_id']}"
+            else:
+                scope_flag = f"--run {context.get('run_key') or ''}"
+            lines.append(f"- 只读查询入口（Windows 可用）: {wrapper}")
+            lines.append(f'  查看简报或任务说明: "{wrapper}" show {scope_flag}')
+            lines.append(f'  搜索历史: "{wrapper}" search {scope_flag} --query 关键词')
+            lines.append(f'  查收消息与确认: "{wrapper}" inbox {scope_flag}')
+        if context.get("summary"):
+            lines.append("运行上下文摘要:")
+            lines.append(context["summary"])
     lines.append("约束:")
     lines.append(
         f"- 只改当前工作树；push={constraints.get('push', 'forbidden')}；"

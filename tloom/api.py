@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from tloom.core import Core
+from tloom.context import query_context
 from tloom.errors import CoreError
 from tloom.feishu import FeishuConnector
 from tloom.history import read_texts
@@ -44,6 +45,10 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     return self._file(parsed.path.lstrip("/"), _mime(parsed.path))
                 if parsed.path == "/api/health":
                     return self._json({"ok": True, "service": "tloom"})
+                if parsed.path == "/api/context":
+                    query = parse_qs(parsed.query)
+                    params = {key: values[0] for key, values in query.items()}
+                    return self._json(query_context(core.db, core.cfg, params))
                 if parsed.path == "/api/templates":
                     return self._json(core.list_templates())
                 if parsed.path.startswith("/api/templates/"):

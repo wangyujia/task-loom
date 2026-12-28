@@ -70,7 +70,9 @@ def migrate_legacy_home() -> None:
     _rewrite_legacy_paths(HOME_DIR)
 
 
-def load_config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def load_config(
+    overrides: dict[str, Any] | None = None, *, create_dirs: bool = True
+) -> dict[str, Any]:
     cfg = deepcopy(DEFAULTS)
     path = config_path()
     if os.path.isfile(path):
@@ -87,8 +89,9 @@ def load_config(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         _merge(cfg, overrides)
     if is_forbidden_db_path(cfg["db_path"]) or is_forbidden_db_path(cfg["lock_path"]):
         raise RuntimeError("SQLite 与进程锁必须放在 WSL 本机文件系统，不能放在 /mnt/c")
-    os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
-    os.makedirs(cfg["artifacts_dir"], exist_ok=True)
+    if create_dirs:
+        os.makedirs(os.path.dirname(cfg["db_path"]), exist_ok=True)
+        os.makedirs(cfg["artifacts_dir"], exist_ok=True)
     return cfg
 
 

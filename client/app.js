@@ -511,6 +511,10 @@ function renderConversation(item, messages, kind) {
     const agentText = stepAgent
       ? t("current_agent", { agent: stepAgent })
       : t("agent", { agent: step.worker });
+    const canCancelStep = isRun && ["ready", "claimed", "running", "awaiting-approval"].includes(step.status);
+    const cancelStep = canCancelStep
+      ? `<button type="button" class="danger" data-cancel-task="${escapeAttr(step.id)}">${escapeHtml(t("cancel_step"))}</button>`
+      : "";
     return `
       <div class="step-block" data-step="${escapeAttr(step.id)}">
         <div class="step-head">
@@ -518,7 +522,10 @@ function renderConversation(item, messages, kind) {
             ${headerLeft}
             <div class="muted">${escapeHtml(step.id)} · ${escapeHtml(agentText)}</div>
           </div>
-          <span class="status ${escapeAttr(step.status)}">${escapeHtml(statusLabel(step.status))}</span>
+          <div class="row">
+            <span class="status ${escapeAttr(step.status)}">${escapeHtml(statusLabel(step.status))}</span>
+            ${cancelStep}
+          </div>
         </div>
         <div class="timeline">
           ${stepMessages.map(renderMessage).join("")}

@@ -7,11 +7,17 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import uuid
 from typing import Any
 
 from tloom.adapter_main import build_prompt
+from tloom.context import (
+    build_dispatch_context,
+    is_safe_context_key,
+    refresh_context_for_tasks,
+)
 from tloom.db import Database, dumps, loads, now, row_run, row_task, row_template
 from tloom.dispatch import has_check_command
 from tloom.errors import CoreError
@@ -119,7 +125,39 @@ class Core:
         self.cfg = cfg
         self._inflight_guard = threading.Lock()
         self._inflight: dict[str, threading.Event] = {}
+        self._local = threading.local()
         self.seed_defaults()
+
+    def _mark_dirty(self, task_id: str | None) -> None:
+        if not task_id:
+            return
+        dirty = getattr(self._local, "dirty", None)
+        if dirty is None:
+            try:
+                refresh_context_for_tasks(self.db, self.cfg, [str(task_id)])
+            except Exception:
+                pass
+            return
+        dirty.add(str(task_id))
+
+    def _immediate(self, fn):
+        """Run a write transaction, then sync context packs once the commit succeeded."""
+        if getattr(self._local, "dirty", None) is not None:
+            return self.db.immediate(fn)
+        dirty: set[str] = set()
+        self._local.dirty = dirty
+        try:
+            result = self.db.immediate(fn)
+        except Exception:
+            self._local.dirty = None
+            raise
+        self._local.dirty = None
+        if dirty:
+            try:
+                refresh_context_for_tasks(self.db, self.cfg, sorted(dirty))
+            except Exception as exc:
+                print(f"context refresh failed: {exc}", file=sys.stderr)
+        return result
 
     def seed_defaults(self) -> None:
         existing = self.db.query_one("SELECT template_id FROM templates LIMIT 1")
@@ -178,7 +216,7 @@ class Core:
             )
             return {"template_id": template_id, "version": version}
 
-        created = self.db.immediate(write)
+        created = self._immediate(write)
         return self.get_template(created["template_id"], created["version"])
 
     def list_templates(self) -> list[dict[str, Any]]:
@@ -246,7 +284,7 @@ class Core:
                 ),
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_run(run_id)
 
     def list_runs(self) -> list[dict[str, Any]]:
@@ -290,8 +328,10 @@ class Core:
             if run["status"] not in {"running", "awaiting-approval"}:
                 raise CoreError("当前运行不可修改")
             self._edit_unstarted(conn, run, payload)
+            for row in conn.execute("SELECT id FROM tasks WHERE parent = ?", (run_id,)):
+                self._mark_dirty(row["id"])
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_run(run_id)
 
     def start_run(self, run_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -372,28 +412,45 @@ class Core:
             )
             self._refresh_run(conn, run_id)
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_run(run_id)
 
     def submit_single(self, payload: dict[str, Any]) -> dict[str, Any]:
         proposal = sanitize_proposal(payload, self.cfg)
         if not proposal["goal"]:
             raise CoreError("任务目标不能为空")
-        task_id = payload.get("id") or new_id("task")
+        raw_id = payload.get("id")
+        if raw_id not in (None, ""):
+            task_id = str(raw_id).strip()
+            if not is_safe_context_key(task_id):
+                raise CoreError("任务 id 不合法", status=400)
+        else:
+            task_id = new_id("task")
 
         def write(conn: sqlite3.Connection) -> None:
+            parent = proposal.get("parent")
+            if parent not in (None, ""):
+                parent = str(parent).strip()
+                if not is_safe_context_key(parent):
+                    raise CoreError("父运行标识不合法", status=400)
+                if not conn.execute(
+                    "SELECT 1 FROM runs WHERE run_id = ?", (parent,)
+                ).fetchone():
+                    raise CoreError("父运行不存在", status=404)
+            else:
+                parent = None
             self._insert_task(
                 conn,
                 {
                     **proposal,
                     "id": task_id,
-                    "parent": proposal.get("parent"),
+                    "parent": parent,
                     "step_name": proposal.get("step_name") or "单步任务",
                     "code_step": True,
                 },
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_task(task_id)
 
     def get_task(self, task_id: str) -> dict[str, Any]:
@@ -449,7 +506,7 @@ class Core:
                 raise CoreError("步骤已结束，不能取消", code="conflict", status=409)
             self._cancel_task_row(conn, task, reason)
 
-        self.db.immediate(write)
+        self._immediate(write)
         self._signal_inflight([task_id])
         return self.get_task(task_id)
 
@@ -474,9 +531,11 @@ class Core:
             if not cancelled:
                 raise CoreError("运行已结束，没有可取消的步骤", code="conflict", status=409)
             self._refresh_run(conn, run_id)
+            for task_id in cancelled:
+                self._mark_dirty(task_id)
             return cancelled
 
-        cancelled = self.db.immediate(write)
+        cancelled = self._immediate(write)
         self._signal_inflight(cancelled)
         return {"run": self.get_run(run_id), "cancelled": cancelled}
 
@@ -504,8 +563,9 @@ class Core:
             self._add_event(conn, task, "retry", "手动重试")
             if task["parent"]:
                 self._refresh_run(conn, task["parent"])
+            self._mark_dirty(task_id)
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_task(task_id)
 
     # --- scheduler primitives ---
@@ -584,6 +644,7 @@ class Core:
                         (count, ts, row["id"]),
                     )
                 recovered.append(row["id"])
+                self._mark_dirty(row["id"])
                 self._close_attempt(
                     conn,
                     row,
@@ -595,7 +656,7 @@ class Core:
                     self._refresh_run(conn, row["parent"])
             self._recover_open_attempts(conn)
 
-        self.db.immediate(write)
+        self._immediate(write)
         return recovered
 
     def claim_one(self, exclude_ids: set[str] | None = None) -> dict[str, Any] | None:
@@ -640,9 +701,10 @@ class Core:
             if not fresh or fresh["status"] != "claimed":
                 return None
             self._add_event(conn, fresh, "claim", "任务已领取")
+            self._mark_dirty(fresh["id"])
             return row_task(fresh)
 
-        return self.db.immediate(write)
+        return self._immediate(write)
 
     def renew_lease(self, task_id: str) -> None:
         def write(conn: sqlite3.Connection) -> None:
@@ -655,7 +717,7 @@ class Core:
                 (ts + float(self.cfg.get("lease_seconds", 120)), ts, task_id),
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
 
     def prepare_dispatch(self, task_id: str) -> dict[str, Any]:
         """After claim: maybe wait for before-approval, otherwise mark running."""
@@ -664,6 +726,7 @@ class Core:
             task = self._require_task(conn, task_id)
             if task["status"] != "claimed":
                 raise CoreError("任务不在 claimed 状态")
+            self._mark_dirty(task_id)
             if task["confirm_before"] and not self._approved(conn, task, "before", "start"):
                 self._await_approval(
                     conn,
@@ -697,7 +760,7 @@ class Core:
             self._open_attempt(conn, fresh, envelope)
             return {"action": "dispatch", "task": fresh, "envelope": envelope}
 
-        return self.db.immediate(write)
+        return self._immediate(write)
 
     def apply_result(self, task_id: str, result: dict[str, Any]) -> dict[str, Any]:
         def write(conn: sqlite3.Connection) -> None:
@@ -707,6 +770,7 @@ class Core:
             incoming_attempt = result.get("attempt")
             if incoming_attempt is not None and int(incoming_attempt) != int(task["attempt"] or 0):
                 return
+            self._mark_dirty(task_id)
             status = result.get("status") or "failed"
             ts = now()
             conn.execute(
@@ -807,7 +871,7 @@ class Core:
             self._accept_or_complete(conn, task, result)
             self._sync_attempt_status(conn, task_id)
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_task(task_id)
 
     def decide_approval(self, approval_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -830,6 +894,7 @@ class Core:
             ).fetchone()
             if not row:
                 raise CoreError("确认记录不存在", status=404)
+            self._mark_dirty(row["task_id"])
             if row["status"] == "expired":
                 raise CoreError("确认已过期", code="expired", status=409)
             if row["status"] == "cancelled":
@@ -916,7 +981,7 @@ class Core:
             ).fetchone()
             return dict(fresh)
 
-        decided = self.db.immediate(write)
+        decided = self._immediate(write)
         if expired_error:
             raise expired_error
         return decided
@@ -932,9 +997,10 @@ class Core:
                 "SELECT * FROM tasks WHERE status = 'awaiting-approval'"
             ).fetchall()
             for task in waiting:
+                self._mark_dirty(task["id"])
                 self._reissue_if_waiting(conn, task)
 
-        self.db.immediate(write)
+        self._immediate(write)
 
     def remember_inbound(self, platform: str, message_id: str, session_id: str, sender: str, raw: str) -> bool:
         def write(conn: sqlite3.Connection) -> bool:
@@ -950,7 +1016,7 @@ class Core:
             except sqlite3.IntegrityError:
                 return False
 
-        return self.db.immediate(write)
+        return self._immediate(write)
 
     def forget_inbound(self, platform: str, message_id: str) -> None:
         def write(conn: sqlite3.Connection) -> None:
@@ -959,7 +1025,7 @@ class Core:
                 (platform, message_id),
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
 
     def enqueue_notification(self, channel: str, payload: dict[str, Any]) -> None:
         def write(conn: sqlite3.Connection) -> None:
@@ -971,7 +1037,7 @@ class Core:
                 (channel, dumps(payload), now()),
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
 
     def pending_notifications(self) -> list[dict[str, Any]]:
         rows = self.db.query(
@@ -986,7 +1052,7 @@ class Core:
                 (status, notification_id),
             )
 
-        self.db.immediate(write)
+        self._immediate(write)
 
     # --- internals ---
 
@@ -1149,6 +1215,7 @@ class Core:
                 "fork",
                 f"从 {payload.get('forked_from_task_id')}#{payload.get('forked_from_attempt')} 分出",
             )
+        self._mark_dirty(task_id)
 
     def _edit_unstarted(self, conn: sqlite3.Connection, run: sqlite3.Row, payload: dict[str, Any]) -> None:
         incoming = payload.get("steps")
@@ -1284,6 +1351,7 @@ class Core:
             inputs.append(
                 {
                     "task_id": task_id,
+                    "attempt": int(task["attempt"] or 0) or 1,
                     "output_commit": task["output_commit"],
                     "artifacts": loads(task["artifacts_json"], {}),
                 }
@@ -1292,6 +1360,7 @@ class Core:
                 "UPDATE tasks SET inputs=?, input_commit=?, updated_at=? WHERE id=?",
                 (dumps(inputs), task["output_commit"] or row["input_commit"], now(), row["id"]),
             )
+            self._mark_dirty(row["id"])
 
     def _fail_or_retry(
         self,
@@ -1363,6 +1432,7 @@ class Core:
         )
         if cursor.rowcount == 0:
             return False
+        self._mark_dirty(task["id"])
         self._cancel_pending_approvals(conn, task["id"], ts)
         self._settle_pending_messages(conn, task["id"])
         self._close_attempt(
@@ -1839,7 +1909,7 @@ class Core:
             )
             self._add_event(conn, source, "fork", f"分出新任务 {new_id_value}")
 
-        self.db.immediate(write)
+        self._immediate(write)
         return self.get_task(new_id_value)
 
     def _open_attempt(
@@ -1861,6 +1931,7 @@ class Core:
         ).fetchall()
         extra = [f"用户干预消息：{row['content']}" for row in pending]
         envelope["extra_prompt"] = extra
+        envelope["context"] = build_dispatch_context(conn, self.cfg, task, attempt)
         instruction = build_prompt(envelope, None, extra=extra)
         write_text(paths["prompt"], instruction)
         if pending:
@@ -2082,6 +2153,7 @@ class Core:
                         """,
                         (row["task_id"], row["attempt"]),
                     )
+                    self._mark_dirty(row["task_id"])
                 continue
             directory = row["artifact_dir"]
             status = "incomplete"
@@ -2101,6 +2173,7 @@ class Core:
                     row["attempt"],
                 ),
             )
+            self._mark_dirty(row["task_id"])
 
     def _add_event(
         self,
@@ -2123,6 +2196,7 @@ class Core:
             """,
             (task_id, run_id, attempt, kind, detail, ts),
         )
+        self._mark_dirty(task_id)
         sentence_kind = message_kind or kind
         template = STATUS_SENTENCES.get(sentence_kind)
         if template is None and message_text is None:
@@ -2168,6 +2242,8 @@ class Core:
             """,
             (run_id, task_id, int(attempt or 0), role, kind, content, effect, ts),
         )
+        if task_id:
+            self._mark_dirty(task_id)
         return {
             "id": int(cursor.lastrowid),
             "run_id": run_id,
@@ -2286,6 +2362,15 @@ class Core:
                         (text, message["id"], pending["approval_id"]),
                     )
                     message["approval_id"] = pending["approval_id"]
+            if bound_task:
+                self._mark_dirty(bound_task)
+            elif effective_run:
+                row = conn.execute(
+                    "SELECT id FROM tasks WHERE parent = ? ORDER BY step_index LIMIT 1",
+                    (effective_run,),
+                ).fetchone()
+                if row:
+                    self._mark_dirty(row["id"])
             return message
 
-        return self.db.immediate(write)
+        return self._immediate(write)

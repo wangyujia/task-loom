@@ -15,9 +15,42 @@ from tloom.feishu import FeishuConnector
 from tloom.scheduler import Scheduler
 
 
+def _run_context(db: str | None, lock: str | None, rest: list[str]) -> int:
+    from tloom.context_cli import main as context_main
+
+    if not db:
+        try:
+            migrate_legacy_home()
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    context_argv: list[str] = []
+    if db:
+        context_argv.extend(["--db", db])
+    if lock:
+        context_argv.extend(["--lock", lock])
+    context_argv.extend(rest)
+    return context_main(context_argv)
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    if raw_argv[:1] == ["context"]:
+        from tloom.context_cli import main as context_main
+
+        if not any(arg == "--db" or arg.startswith("--db=") for arg in raw_argv[1:]):
+            try:
+                migrate_legacy_home()
+            except RuntimeError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        return context_main(raw_argv[1:])
     parser = argparse.ArgumentParser(prog="tloom")
-    parser.add_argument("command", choices=["serve", "recover", "templates", "gc"])
+    parser.add_argument(
+        "command",
+        choices=["serve", "recover", "templates", "gc", "context"],
+        help="context: 只读查询运行上下文（python3 -m tloom context --help）",
+    )
     parser.add_argument("--db")
     parser.add_argument("--lock")
     parser.add_argument("--host")
@@ -25,7 +58,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--adapter-mode")
     parser.add_argument("--days", type=float, default=7.0, help="gc: only worktrees older than this many days")
     parser.add_argument("--apply", action="store_true", help="gc: actually remove planned worktrees")
-    args = parser.parse_args(argv)
+    args, rest = parser.parse_known_args(raw_argv)
+    if args.command == "context":
+        return _run_context(args.db, args.lock, rest)
+    if rest:
+        parser.parse_args(raw_argv)
 
     overrides = {}
     if args.db:
@@ -94,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    from tloom.context import ensure_wrapper
+
+    ensure_wrapper(cfg)
     core.recover_leases()
     feishu = FeishuConnector(core, cfg)
     scheduler.start_background()
