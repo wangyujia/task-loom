@@ -41,8 +41,11 @@ def make_handler(core: Core, feishu: FeishuConnector):
                     return self._file("index.html", "text/html; charset=utf-8")
                 if parsed.path.startswith("/client/"):
                     return self._file(parsed.path[len("/client/") :], _mime(parsed.path))
-                if parsed.path in {"/app.js", "/styles.css", "/i18n.js"}:
-                    return self._file(parsed.path.lstrip("/"), _mime(parsed.path))
+                if parsed.path in {"/app.js", "/styles.css", "/i18n.js", "/icon.svg", "/favicon.svg", "/icon.png", "/icon.ico", "/favicon.ico"}:
+                    name = parsed.path.lstrip("/")
+                    if parsed.path in {"/favicon.svg", "/favicon.ico"}:
+                        name = "icon.svg" if parsed.path == "/favicon.svg" else "icon.ico"
+                    return self._file(name, _mime(name))
                 if parsed.path == "/api/health":
                     return self._json({"ok": True, "service": "tloom"})
                 if parsed.path == "/api/context":
@@ -221,4 +224,10 @@ def _mime(path: str) -> str:
         return "text/css; charset=utf-8"
     if path.endswith(".html"):
         return "text/html; charset=utf-8"
+    if path.endswith(".svg"):
+        return "image/svg+xml"
+    if path.endswith(".png"):
+        return "image/png"
+    if path.endswith(".ico"):
+        return "image/x-icon"
     return "application/octet-stream"

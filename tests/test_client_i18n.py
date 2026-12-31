@@ -49,6 +49,7 @@ class ClientI18nTest(unittest.TestCase):
         referenced |= set(re.findall(r':\s*"(status_[a-z_]+)"', app))
         referenced |= set(re.findall(r'data-i18n="([a-z0-9_]+)"', html))
         referenced |= set(re.findall(r'data-i18n-placeholder="([a-z0-9_]+)"', html))
+        referenced |= set(re.findall(r'data-i18n-title="([a-z0-9_]+)"', html))
         referenced |= set(re.findall(r'data-i18n="([a-z0-9_]+)"', app))
         referenced |= set(re.findall(r'data-i18n-placeholder="([a-z0-9_]+)"', app))
         referenced |= set(re.findall(r'"((?:kind|timing|action|artifact)_[a-z0-9_]+)"', app))

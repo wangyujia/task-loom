@@ -10,7 +10,7 @@
 
 ## 1. 现状判定
 
-- **文档**：三份文档已同步至 v0.3。编排核心自建；本机 WebView 客户端约定为左侧列出草稿、运行和单步任务，草稿右侧可编辑，启动后右侧看对话，模板和语言等放进系统设置；飞书与客户端都可通知和确认；智能调用由编排进程在状态机之外发起、可替换、不落库。
+- **文档**：三份文档已同步至 v0.3。编排核心自建；本机 WebView 客户端约定为左侧列出草稿、运行和单步任务，草稿右侧可编辑，启动后右侧看对话，模板单独入口，语言等放进系统设置；飞书与客户端都可通知和确认；智能调用由编排进程在状态机之外发起、可替换、不落库。
 - **代码**：编排核心、mock adapter、本机接口和左右分栏客户端已落地。任务对话、`messages` 表和用户干预发送已实现。新增模拟 CLI（`adapters/sim_cli.py`，`simulate_cli` 开关）用于无真实 CLI 时验证 adapter 通路；真实 grok / agy / codebuddy CLI 仍未安装。新增手动取消/重试（核心、本机接口与客户端按钮）、客户端中英文切换、飞书连接器离线契约测试、保守 worktree 清理命令 `tloom gc`（默认 dry-run），并修复 WSL 创建 worktree 的 `.git` 绝对路径指针以兼容 Windows git/CLI；阶段 0 冒烟脚本 `scripts/phase0_smoke.sh` 已就位。跨步骤共享上下文已落地：`tloom/context.py` 在 `<worktrees_root>/.context/<run_key>/` 生成 `brief.md`、`tasks/`、`reports/`、`artifacts/`，派发时把共享文件路径、上游产物 Windows 副本和内联摘要注入 prompt；只读查询由 `tloom context show|brief|search|inbox`、`GET /api/context` 与自动生成的 `tloom-ctx.cmd` 提供。
 - **链路**：本机接口、模板运行、mock 交接、按次历史、步骤 fork、任务对话、手动取消/重试、客户端多语言与枚举标签、工作树清理与跨 WSL/Windows worktree、共享上下文包与只读查询均有自动化测试。飞书连接器仅用本地 fake 服务器做了离线契约测试；真实飞书收发与跨真实 Agent 交接仍未取证；共享上下文由真实 CLI 读取 `tloom-ctx.cmd` 与 Windows 副本的效果待安装 CLI 后实测。
 - **结论**：讨论稿对应的第一版核心已经能跑；阶段 0 的真实 CLI 冒烟、V7～V14 的正式取证仍未完成。左右分栏、任务对话、手动控制、多语言和离线飞书链路已实现，待真实使用与真实通道取证。

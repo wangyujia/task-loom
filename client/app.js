@@ -33,8 +33,62 @@ const state = {
   health: "connecting",
 };
 
+const LANG_OPTIONS = [
+  { code: "system", native: "" },
+  { code: "en", native: "English" },
+  { code: "fr", native: "Français" },
+  { code: "de", native: "Deutsch" },
+  { code: "es", native: "Español" },
+  { code: "pt", native: "Português" },
+  { code: "zh-CN", native: "简体中文" },
+  { code: "zh-TW", native: "繁體中文" },
+  { code: "ja", native: "日本語" },
+  { code: "ko", native: "한국어" },
+];
+
+function langPref() {
+  return localStorage.getItem("tloom-lang") || "system";
+}
+
+function detectLang(code) {
+  const nav = String(code || "zh-CN").toLowerCase();
+  if (nav.startsWith("zh-tw") || nav.startsWith("zh-hk") || nav.startsWith("zh-hant")) {
+    return "zh-TW";
+  }
+  if (nav.startsWith("zh")) {
+    return "zh-CN";
+  }
+  if (nav.startsWith("ja")) {
+    return "ja";
+  }
+  if (nav.startsWith("ko")) {
+    return "ko";
+  }
+  if (nav.startsWith("fr")) {
+    return "fr";
+  }
+  if (nav.startsWith("de")) {
+    return "de";
+  }
+  if (nav.startsWith("es")) {
+    return "es";
+  }
+  if (nav.startsWith("pt")) {
+    return "pt";
+  }
+  return "en";
+}
+
+function resolveLang(pref) {
+  const code = pref === "system" ? detectLang(navigator.language || "zh-CN") : pref;
+  if (I18N[code]) {
+    return code;
+  }
+  return String(code).toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+}
+
 function lang() {
-  return localStorage.getItem("tloom-lang") === "en" ? "en" : "zh-CN";
+  return resolveLang(langPref());
 }
 
 function t(key, vars) {
@@ -383,17 +437,17 @@ function renderDraftForm(run) {
       <div class="muted" id="draft-meta">${escapeHtml(t("draft_meta", { revision: run.revision }))}</div>
     </div>
     <form id="edit-run" class="detail-form stack">
-      <label><span data-i18n="label_name"></span><input name="name" value="${escapeAttr(run.name || "")}"></label>
-      <label><span data-i18n="label_goal"></span><input name="goal" value="${escapeAttr(run.goal || "")}" data-i18n-placeholder="goal_ph" placeholder="${escapeAttr(t("goal_ph"))}"></label>
-      <label><span data-i18n="label_repo"></span><input name="repo" value="${escapeAttr(run.repo || "")}"></label>
-      <label><span data-i18n="label_base_ref"></span><input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
-      <label><span data-i18n="label_worktree_mode"></span>
+      <label><span>${escapeHtml(t("label_name"))}</span><input name="name" value="${escapeAttr(run.name || "")}"></label>
+      <label><span>${escapeHtml(t("label_goal"))}</span><input name="goal" value="${escapeAttr(run.goal || "")}" data-i18n-placeholder="goal_ph" placeholder="${escapeAttr(t("goal_ph"))}"></label>
+      <label><span>${escapeHtml(t("label_repo"))}</span><input name="repo" value="${escapeAttr(run.repo || "")}"></label>
+      <label><span>${escapeHtml(t("label_base_ref"))}</span><input name="base_ref" value="${escapeAttr(run.base_ref || "HEAD")}"></label>
+      <label><span>${escapeHtml(t("label_worktree_mode"))}</span>
         <select name="worktree_mode">
           <option value="per_step" data-i18n="per_step" ${run.worktree_mode === "per_step" ? "selected" : ""}>${escapeHtml(t("per_step"))}</option>
           <option value="per_run" data-i18n="per_run" ${run.worktree_mode === "per_run" ? "selected" : ""}>${escapeHtml(t("per_run"))}</option>
         </select>
       </label>
-      <label><span data-i18n="label_steps_json"></span><textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
+      <label><span>${escapeHtml(t("label_steps_json"))}</span><textarea name="steps" rows="12">${escapeHtml(JSON.stringify(steps, null, 2))}</textarea></label>
       <div class="row">
         <button type="button" id="start-run" class="primary" data-i18n="start_run">${escapeHtml(t("start_run"))}</button>
         <button type="submit" data-i18n="save_draft">${escapeHtml(t("save_draft"))}</button>
@@ -909,6 +963,7 @@ function renderTemplates() {
 function editTemplate(templateId) {
   const tpl = state.templates.find((item) => item.template_id === templateId);
   const form = document.getElementById("template-form");
+  openModal("templates-modal");
   form.classList.remove("hidden");
   form.dataset.templateId = templateId;
   form.name.value = tpl.name;
@@ -935,18 +990,74 @@ function applyStaticText() {
   document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
     node.placeholder = t(node.dataset.i18nPlaceholder);
   });
+  document.querySelectorAll("[data-i18n-title]").forEach((node) => {
+    const text = t(node.dataset.i18nTitle);
+    node.title = text;
+    node.setAttribute("aria-label", text);
+  });
   renderHealth();
 }
 
+function themePref() {
+  return localStorage.getItem("tloom-theme") || "system";
+}
+
+function renderLangPicker() {
+  const root = document.getElementById("lang-picker");
+  const current = langPref();
+  root.innerHTML = "";
+  LANG_OPTIONS.forEach((option) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "picker-chip" + (current === option.code ? " active" : "");
+    button.textContent = option.code === "system" ? t("follow_system") : option.native;
+    button.onclick = () => {
+      localStorage.setItem("tloom-lang", option.code);
+      applyPreferences();
+      root.classList.add("hidden");
+      refresh();
+    };
+    root.appendChild(button);
+  });
+}
+
+function renderThemePicker() {
+  const root = document.getElementById("theme-picker");
+  const current = themePref();
+  root.innerHTML = "";
+  [["system", "theme_system"], ["light", "theme_light"], ["dark", "theme_dark"]].forEach(([code, key]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "picker-chip" + (current === code ? " active" : "");
+    button.textContent = t(key);
+    button.onclick = () => {
+      localStorage.setItem("tloom-theme", code);
+      applyPreferences();
+      root.classList.add("hidden");
+    };
+    root.appendChild(button);
+  });
+}
+
 function applyPreferences() {
-  const theme = localStorage.getItem("tloom-theme") || "dark";
+  const theme = themePref();
   const effective = theme === "system"
     ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
     : theme;
   document.body.classList.toggle("theme-light", effective === "light");
-  document.getElementById("theme-select").value = theme;
-  document.getElementById("lang-select").value = lang();
+  if (window.tloomSetTheme) {
+    window.tloomSetTheme(effective);
+  }
+  const langOption = LANG_OPTIONS.find((item) => item.code === langPref()) || LANG_OPTIONS[0];
+  document.getElementById("setting-lang-value").textContent = langOption.code === "system"
+    ? t("follow_system")
+    : langOption.native;
+  document.getElementById("setting-theme-value").textContent = t(
+    theme === "light" ? "theme_light" : theme === "dark" ? "theme_dark" : "theme_system"
+  );
   applyStaticText();
+  renderLangPicker();
+  renderThemePicker();
   const draftMeta = document.getElementById("draft-meta");
   if (draftMeta && state.currentRun && state.currentRun.status === "draft") {
     draftMeta.textContent = t("draft_meta", { revision: state.currentRun.revision });
@@ -957,21 +1068,48 @@ function applyPreferences() {
   }
 }
 
+function closeModal(id) {
+  document.getElementById(id).classList.add("hidden");
+}
+
+function openModal(id) {
+  closeModal("settings");
+  closeModal("templates-modal");
+  closeModal("create-modal");
+  document.getElementById("lang-picker").classList.add("hidden");
+  document.getElementById("theme-picker").classList.add("hidden");
+  document.getElementById(id).classList.remove("hidden");
+}
+
 document.getElementById("refresh").onclick = () => refresh();
-document.getElementById("open-settings").onclick = () => {
-  document.getElementById("settings").classList.remove("hidden");
+document.getElementById("open-create").onclick = () => openModal("create-modal");
+document.getElementById("close-create").onclick = () => closeModal("create-modal");
+document.getElementById("create-modal").onclick = (event) => {
+  if (event.target.id === "create-modal") {
+    closeModal("create-modal");
+  }
 };
-document.getElementById("close-settings").onclick = () => {
-  document.getElementById("settings").classList.add("hidden");
+document.getElementById("open-templates").onclick = () => openModal("templates-modal");
+document.getElementById("close-templates").onclick = () => closeModal("templates-modal");
+document.getElementById("templates-modal").onclick = (event) => {
+  if (event.target.id === "templates-modal") {
+    closeModal("templates-modal");
+  }
 };
-document.getElementById("theme-select").onchange = (event) => {
-  localStorage.setItem("tloom-theme", event.target.value);
-  applyPreferences();
+document.getElementById("open-settings").onclick = () => openModal("settings");
+document.getElementById("close-settings").onclick = () => closeModal("settings");
+document.getElementById("settings").onclick = (event) => {
+  if (event.target.id === "settings") {
+    closeModal("settings");
+  }
 };
-document.getElementById("lang-select").onchange = (event) => {
-  localStorage.setItem("tloom-lang", event.target.value);
-  applyPreferences();
-  refresh();
+document.getElementById("edit-lang").onclick = () => {
+  document.getElementById("theme-picker").classList.add("hidden");
+  document.getElementById("lang-picker").classList.toggle("hidden");
+};
+document.getElementById("edit-theme").onclick = () => {
+  document.getElementById("lang-picker").classList.add("hidden");
+  document.getElementById("theme-picker").classList.toggle("hidden");
 };
 document.getElementById("new-template").onclick = () => {
   const form = document.getElementById("template-form");
@@ -1039,7 +1177,7 @@ document.getElementById("draft-form").onsubmit = (event) => {
           worktree_mode: form.worktree_mode.value || undefined,
         }),
       });
-      document.getElementById("settings").classList.add("hidden");
+      closeModal("create-modal");
       await refresh();
       select("run", run.run_id);
     } catch (err) {
@@ -1059,7 +1197,7 @@ document.getElementById("single-form").onsubmit = (event) => {
         body: JSON.stringify({ text: form.text.value }),
       });
       form.text.value = "";
-      document.getElementById("settings").classList.add("hidden");
+      closeModal("create-modal");
       await refresh();
       select("task", task.id);
     } catch (err) {
@@ -1071,7 +1209,7 @@ document.getElementById("single-form").onsubmit = (event) => {
 if (window.matchMedia) {
   const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
   const onSchemeChange = () => {
-    if ((localStorage.getItem("tloom-theme") || "dark") === "system") {
+    if ((localStorage.getItem("tloom-theme") || "system") === "system") {
       applyPreferences();
     }
   };
@@ -1081,6 +1219,13 @@ if (window.matchMedia) {
     lightScheme.addListener(onSchemeChange);
   }
 }
+
+window.addEventListener("languagechange", () => {
+  if (langPref() === "system") {
+    applyPreferences();
+    refresh();
+  }
+});
 
 applyPreferences();
 refresh();

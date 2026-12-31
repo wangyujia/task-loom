@@ -38,7 +38,7 @@ func main() {
 	if err := ensureCore(root, page); err != nil {
 		exitf("%v", err)
 	}
-	if err := openWindow(page.String()); err != nil {
+	if err := openWindow(root, page.String()); err != nil {
 		exitf("%v", err)
 	}
 }
@@ -99,7 +99,7 @@ func coreHealthy(health string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-func openWindow(page string) error {
+func openWindow(root, page string) error {
 	dataPath := filepath.Join(os.Getenv("LOCALAPPDATA"), "tloom-webview2")
 	if err := os.MkdirAll(dataPath, 0o755); err != nil {
 		return err
@@ -119,6 +119,15 @@ func openWindow(page string) error {
 		return fmt.Errorf("WebView2 窗口创建失败，请确认已安装 WebView2 运行时")
 	}
 	defer window.Destroy()
+	applyWindowIcon(window, root)
+	applyTitleBarTheme(window, "dark")
+	if err := window.Bind("tloomSetTheme", func(theme string) {
+		window.Dispatch(func() {
+			applyTitleBarTheme(window, theme)
+		})
+	}); err != nil {
+		return err
+	}
 	if err := window.Bind("taskLoomGuard", func(href string) {
 		if href == "" || href == "about:blank" || sameOrigin(page, href) {
 			return
@@ -156,6 +165,56 @@ func navigationGuard(page string) string {
     if (window.taskLoomGuard) window.taskLoomGuard(location.href);
   }, 300);
 })();`
+}
+
+func applyWindowIcon(window webview2.WebView, root string) {
+	hwnd := uintptr(window.Window())
+	if hwnd == 0 {
+		return
+	}
+	icoPath := filepath.Join(root, "client", "icon.ico")
+	pathPtr, err := syscall.UTF16PtrFromString(icoPath)
+	if err != nil {
+		return
+	}
+	user32 := syscall.NewLazyDLL("user32.dll")
+	loadImage := user32.NewProc("LoadImageW")
+	sendMessage := user32.NewProc("SendMessageW")
+	const (
+		imageIcon      = 1
+		lrLoadFromFile = 0x0010
+		lrDefaultSize  = 0x0040
+		wmSetIcon      = 0x0080
+		iconSmall      = 0
+		iconBig        = 1
+	)
+	icon, _, _ := loadImage.Call(0, uintptr(unsafe.Pointer(pathPtr)), imageIcon, 0, 0, lrLoadFromFile|lrDefaultSize)
+	if icon == 0 {
+		return
+	}
+	_, _, _ = sendMessage.Call(hwnd, wmSetIcon, iconBig, icon)
+	_, _, _ = sendMessage.Call(hwnd, wmSetIcon, iconSmall, icon)
+}
+
+func applyTitleBarTheme(window webview2.WebView, theme string) {
+	hwnd := uintptr(window.Window())
+	if hwnd == 0 {
+		return
+	}
+	light := theme == "light"
+	darkMode := int32(1)
+	caption := uint32(0x003b291e) // #1e293b
+	text := uint32(0x00fcfaf8)    // #f8fafc
+	if light {
+		darkMode = 0
+		caption = 0x00ffffff // #ffffff
+		text = 0x002a170f    // #0f172a
+	}
+	dwmapi := syscall.NewLazyDLL("dwmapi.dll")
+	setAttr := dwmapi.NewProc("DwmSetWindowAttribute")
+	_, _, _ = setAttr.Call(hwnd, 20, uintptr(unsafe.Pointer(&darkMode)), 4)
+	_, _, _ = setAttr.Call(hwnd, 35, uintptr(unsafe.Pointer(&caption)), 4)
+	_, _, _ = setAttr.Call(hwnd, 36, uintptr(unsafe.Pointer(&text)), 4)
 }
 
 func originOf(page string) string {

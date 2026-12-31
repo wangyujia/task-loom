@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-label="tloom">
+  <defs>
+    <linearGradient id="mark" x1="32" y1="0" x2="0" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e0f2fe"/>
+      <stop offset="1" stop-color="#075985"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="#334155"/>
+  <g fill="url(#mark)">
+    <polygon points="26.6,5 5,5 5,9 22.6,9"/>
+    <polygon points="27,5.4 23,9.4 23,27 27,27"/>
+    <path d="M14 8.6 Q14 18 23.4 18 Q14 18 14 27.4 Q14 18 4.6 18 Q14 18 14 8.6 Z"/>
+  </g>
+</svg>
